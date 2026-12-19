@@ -1,0 +1,635 @@
+//! Hand-written zero-dependency CLI argument parser for `bareweb`.
+
+use std::fmt;
+
+pub const DEFAULT_VIEWPORT_W: u32 = 1024;
+pub const DEFAULT_VIEWPORT_H: u32 = 768;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_JS_MEM_MB: usize = 16;
+pub const DEFAULT_JS_TIMEOUT_MS: u64 = 200;
+pub const MAX_VIEWPORT_DIM: u32 = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpFormat {
+    Text,
+    Markdown,
+    Json,
+    Agent,
+    Links,
+}
+
+impl DumpFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "text" | "txt" => Some(Self::Text),
+            "markdown" | "md" => Some(Self::Markdown),
+            "json" => Some(Self::Json),
+            "agent" => Some(Self::Agent),
+            "links" => Some(Self::Links),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Markdown => "markdown",
+            Self::Json => "json",
+            Self::Agent => "agent",
+            Self::Links => "links",
+        }
+    }
+}
+
+impl fmt::Display for DumpFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Help,
+    Version,
+    Interactive { url: Option<String>, gui: bool },
+    Dump { format: DumpFormat, url: String },
+    Screenshot { out_path: String, url: String },
+    Agent,
+    Serve { addr: String, token: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub allow_http: bool,
+    pub block_trackers: bool,
+    pub blocklist_file: Option<String>,
+    pub fetch_css: bool,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub timeout_secs: u64,
+    pub max_bytes: usize,
+    pub show_stats: bool,
+    pub headless: bool,
+    pub gui: bool,
+    pub enable_js: bool,
+    pub js_mem_mb: usize,
+    pub js_timeout_ms: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            allow_http: false,
+            block_trackers: true,
+            blocklist_file: None,
+            fetch_css: true,
+            viewport_w: DEFAULT_VIEWPORT_W,
+            viewport_h: DEFAULT_VIEWPORT_H,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_bytes: DEFAULT_MAX_BYTES,
+            show_stats: false,
+            headless: false,
+            gui: false,
+            enable_js: false,
+            js_mem_mb: DEFAULT_JS_MEM_MB,
+            js_timeout_ms: DEFAULT_JS_TIMEOUT_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliConfig {
+    pub mode: Mode,
+    pub options: Options,
+}
+
+pub fn parse_viewport(spec: &str) -> Result<(u32, u32), String> {
+    let lower = spec.to_ascii_lowercase();
+    let (w_str, h_str) = lower
+        .split_once('x')
+        .ok_or_else(|| format!("invalid viewport '{}': expected WxH (e.g. 1024x768)", spec))?;
+    let w: u32 = w_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid viewport width '{}' in '{}'", w_str, spec))?;
+    let h: u32 = h_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid viewport height '{}' in '{}'", h_str, spec))?;
+    if w == 0 || h == 0 || w > MAX_VIEWPORT_DIM || h > MAX_VIEWPORT_DIM {
+        return Err(format!(
+            "viewport {}x{} out of range (1..={} per axis)",
+            w, h, MAX_VIEWPORT_DIM
+        ));
+    }
+    Ok((w, h))
+}
+
+pub fn parse_args<I, S>(iter: I) -> Result<CliConfig, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args: Vec<String> = iter.into_iter().map(Into::into).collect();
+    let mut opts = Options::default();
+    let mut dump_format: Option<DumpFormat> = None;
+    let mut screenshot_path: Option<String> = None;
+    let mut agent_mode = false;
+    let mut serve_addr: Option<String> = None;
+    let mut serve_token: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_of_flags = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if end_of_flags {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        match arg.as_str() {
+            "--" => end_of_flags = true,
+            "-h" | "--help" => {
+                return Ok(CliConfig {
+                    mode: Mode::Help,
+                    options: opts,
+                });
+            }
+            "-V" | "--version" => {
+                return Ok(CliConfig {
+                    mode: Mode::Version,
+                    options: opts,
+                });
+            }
+            "--headless" => opts.headless = true,
+            "--gui" => opts.gui = true,
+            "--allow-http" => opts.allow_http = true,
+            "--no-block" => opts.block_trackers = false,
+            "--no-css" => opts.fetch_css = false,
+            "--js" => opts.enable_js = true,
+            "--stats" => opts.show_stats = true,
+            "--agent" => agent_mode = true,
+            "--dump" => {
+                if let Some(next) = args.get(i + 1) {
+                    if let Some(fmt) = DumpFormat::parse(next) {
+                        dump_format = Some(fmt);
+                        i += 1;
+                    } else if next.starts_with('-') {
+                        return Err(format!(
+                            "invalid --dump format '{}': expected text|markdown|json|agent|links",
+                            next
+                        ));
+                    } else {
+                        // Treat `--dump <url>` as `--dump text <url>`
+                        dump_format = Some(DumpFormat::Text);
+                    }
+                } else {
+                    dump_format = Some(DumpFormat::Text);
+                }
+            }
+            "--screenshot" => {
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--screenshot requires an output path (.png or .ppm)".to_string())?;
+                screenshot_path = Some(path.clone());
+                i += 1;
+            }
+            "--serve" => {
+                let addr = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--serve requires a bind address (e.g. 127.0.0.1:8765)".to_string())?;
+                serve_addr = Some(addr.clone());
+                i += 1;
+            }
+            "--token" => {
+                let tok = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--token requires a value".to_string())?;
+                serve_token = Some(tok.clone());
+                i += 1;
+            }
+            "--blocklist" => {
+                let file = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--blocklist requires a hosts file path".to_string())?;
+                opts.blocklist_file = Some(file.clone());
+                i += 1;
+            }
+            "--viewport" => {
+                let spec = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--viewport requires WxH (e.g. 1024x768)".to_string())?;
+                let (w, h) = parse_viewport(spec)?;
+                opts.viewport_w = w;
+                opts.viewport_h = h;
+                i += 1;
+            }
+            "--timeout" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--timeout requires seconds".to_string())?;
+                let secs: u64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout value '{}'", val))?;
+                if secs == 0 {
+                    return Err("--timeout must be at least 1 second".to_string());
+                }
+                opts.timeout_secs = secs;
+                i += 1;
+            }
+            "--max-bytes" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-bytes requires a byte count".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-bytes value '{}'", val))?;
+                if n == 0 {
+                    return Err("--max-bytes must be greater than 0".to_string());
+                }
+                opts.max_bytes = n;
+                i += 1;
+            }
+            "--js-mem" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--js-mem requires a memory limit in MB".to_string())?;
+                let mb: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --js-mem value '{}'", val))?;
+                if mb == 0 {
+                    return Err("--js-mem must be at least 1 MB".to_string());
+                }
+                opts.js_mem_mb = mb;
+                i += 1;
+            }
+            "--js-timeout" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--js-timeout requires a timeout in milliseconds".to_string())?;
+                let ms: u64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --js-timeout value '{}'", val))?;
+                if ms == 0 {
+                    return Err("--js-timeout must be at least 1 ms".to_string());
+                }
+                opts.js_timeout_ms = ms;
+                i += 1;
+            }
+            s if s.starts_with("--") => {
+                if let Some((k, v)) = s.split_once('=') {
+                    match k {
+                        "--dump" => {
+                            let fmt = DumpFormat::parse(v).ok_or_else(|| {
+                                format!(
+                                    "invalid --dump format '{}': expected text|markdown|json|agent|links",
+                                    v
+                                )
+                            })?;
+                            dump_format = Some(fmt);
+                        }
+                        "--screenshot" => screenshot_path = Some(v.to_string()),
+                        "--serve" => serve_addr = Some(v.to_string()),
+                        "--token" => serve_token = Some(v.to_string()),
+                        "--blocklist" => opts.blocklist_file = Some(v.to_string()),
+                        "--viewport" => {
+                            let (w, h) = parse_viewport(v)?;
+                            opts.viewport_w = w;
+                            opts.viewport_h = h;
+                        }
+                        "--timeout" => {
+                            let secs: u64 = v
+                                .parse()
+                                .map_err(|_| format!("invalid --timeout value '{}'", v))?;
+                            if secs == 0 {
+                                return Err("--timeout must be at least 1 second".to_string());
+                            }
+                            opts.timeout_secs = secs;
+                        }
+                        "--max-bytes" => {
+                            let n: usize = v
+                                .parse()
+                                .map_err(|_| format!("invalid --max-bytes value '{}'", v))?;
+                            if n == 0 {
+                                return Err("--max-bytes must be greater than 0".to_string());
+                            }
+                            opts.max_bytes = n;
+                        }
+                        "--js-mem" => {
+                            let mb: usize = v
+                                .parse()
+                                .map_err(|_| format!("invalid --js-mem value '{}'", v))?;
+                            if mb == 0 {
+                                return Err("--js-mem must be at least 1 MB".to_string());
+                            }
+                            opts.js_mem_mb = mb;
+                        }
+                        "--js-timeout" => {
+                            let ms: u64 = v
+                                .parse()
+                                .map_err(|_| format!("invalid --js-timeout value '{}'", v))?;
+                            if ms == 0 {
+                                return Err("--js-timeout must be at least 1 ms".to_string());
+                            }
+                            opts.js_timeout_ms = ms;
+                        }
+                        _ => return Err(format!("unknown flag '{}'", k)),
+                    }
+                } else {
+                    return Err(format!("unknown flag '{}'", s));
+                }
+            }
+            s if s.starts_with('-') && s != "-" => {
+                return Err(format!("unknown flag '{}'", s));
+            }
+            _ => positional.push(arg.clone()),
+        }
+
+        i += 1;
+    }
+
+    let mode_count = usize::from(dump_format.is_some())
+        + usize::from(screenshot_path.is_some())
+        + usize::from(agent_mode)
+        + usize::from(serve_addr.is_some());
+
+    if mode_count > 1 {
+        return Err(
+            "conflicting modes: choose only one of --dump, --screenshot, --agent, or --serve"
+                .to_string(),
+        );
+    }
+
+    if serve_token.is_some() && serve_addr.is_none() {
+        return Err("--token can only be used with --serve <addr>".to_string());
+    }
+
+    let mode = if let Some(format) = dump_format {
+        if positional.len() != 1 {
+            return Err("--dump requires exactly one <url> argument".to_string());
+        }
+        opts.headless = true;
+        Mode::Dump {
+            format,
+            url: positional.remove(0),
+        }
+    } else if let Some(out_path) = screenshot_path {
+        if positional.len() != 1 {
+            return Err("--screenshot requires exactly one <url> argument".to_string());
+        }
+        opts.headless = true;
+        Mode::Screenshot {
+            out_path,
+            url: positional.remove(0),
+        }
+    } else if agent_mode {
+        if !positional.is_empty() {
+            return Err("--agent does not accept positional URL arguments".to_string());
+        }
+        opts.headless = true;
+        Mode::Agent
+    } else if let Some(addr) = serve_addr {
+        if !positional.is_empty() {
+            return Err("--serve does not accept positional URL arguments".to_string());
+        }
+        opts.headless = true;
+        Mode::Serve {
+            addr,
+            token: serve_token,
+        }
+    } else {
+        if opts.headless {
+            return Err(
+                "--headless requires one of: --dump [format] <url>, --screenshot <path> <url>, --agent, or --serve <addr>"
+                    .to_string(),
+            );
+        }
+        if positional.len() > 1 {
+            return Err(format!(
+                "expected at most one <url>, got {} positional arguments",
+                positional.len()
+            ));
+        }
+        Mode::Interactive {
+            url: positional.into_iter().next(),
+            gui: opts.gui,
+        }
+    };
+
+    Ok(CliConfig { mode, options: opts })
+}
+
+pub fn usage_text() -> &'static str {
+    "\
+bareweb - minimal, zero-Google, privacy-first browser & AI-agent engine
+
+USAGE:
+  bareweb [OPTIONS] [url]
+  bareweb --headless --dump [text|markdown|json|agent|links] <url> [OPTIONS]
+  bareweb --headless --screenshot <out.png|out.ppm> <url> [OPTIONS]
+  bareweb --headless --agent [OPTIONS]
+  bareweb --headless --serve <addr> [--token <tok>] [OPTIONS]
+
+MODES:
+  <url>                    Interactive terminal browser (single-key TTY or line prompt)
+  --gui                    Request graphical preview (pure-terminal build prints note & renders)
+  --headless               Run without interactive UI (implied by headless modes below)
+  --dump [FORMAT] <url>    Fetch URL and print text|markdown|json|agent|links to stdout
+  --screenshot <path> <url> Render page with chrome bar to .png or .ppm
+  --agent                  Run JSON-RPC AI-agent loop over stdin/stdout
+  --serve <addr>           Run loopback-only HTTP JSON control server for AI agents
+  --token <tok>            Require Authorization: Bearer <tok> for --serve
+
+PRIVACY & SECURITY OPTIONS:
+  --allow-http             Allow plain HTTP for non-localhost hosts (default: HTTPS-only)
+  --no-block               Disable built-in tracker/ad/telemetry blocking (default: ON)
+  --blocklist <file>       Load additional hosts/domains to block
+  --no-css                 Skip fetching external <link rel=\"stylesheet\"> files
+  --js                     Enable opt-in sandboxed QuickJS-ng engine (default: OFF)
+  --js-mem <mb>            QuickJS-ng memory limit in MB (default: 16)
+  --js-timeout <ms>        QuickJS-ng per-turn timeout in ms (default: 200)
+  --viewport <WxH>         Layout viewport dimensions (default: 1024x768)
+  --timeout <secs>         Network timeout in seconds (default: 15)
+  --max-bytes <n>          Max response body size in bytes (default: 8388608)
+  --stats                  Print security/privacy & RSS memory stats to stderr
+
+OTHER:
+  -h, --help               Show this help message
+  -V, --version            Show version information
+"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dump_with_format_and_flags() {
+        let cfg = parse_args([
+            "--headless",
+            "--dump",
+            "markdown",
+            "https://example.com",
+            "--stats",
+            "--no-css",
+            "--viewport",
+            "800x600",
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.mode,
+            Mode::Dump {
+                format: DumpFormat::Markdown,
+                url: "https://example.com".to_string()
+            }
+        );
+        assert!(cfg.options.headless);
+        assert!(cfg.options.show_stats);
+        assert!(!cfg.options.fetch_css);
+        assert_eq!((cfg.options.viewport_w, cfg.options.viewport_h), (800, 600));
+    }
+
+    #[test]
+    fn parse_dump_defaults_to_text() {
+        let cfg = parse_args(["--headless", "--dump", "https://example.com"]).unwrap();
+        assert_eq!(
+            cfg.mode,
+            Mode::Dump {
+                format: DumpFormat::Text,
+                url: "https://example.com".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_screenshot_and_equals_syntax() {
+        let cfg = parse_args([
+            "--screenshot=/tmp/out.png",
+            "--allow-http",
+            "--no-block",
+            "--timeout=5",
+            "--max-bytes=1024",
+            "http://example.com",
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.mode,
+            Mode::Screenshot {
+                out_path: "/tmp/out.png".to_string(),
+                url: "http://example.com".to_string()
+            }
+        );
+        assert!(cfg.options.allow_http);
+        assert!(!cfg.options.block_trackers);
+        assert_eq!(cfg.options.timeout_secs, 5);
+        assert_eq!(cfg.options.max_bytes, 1024);
+    }
+
+    #[test]
+    fn parse_agent_and_serve() {
+        let agent = parse_args(["--headless", "--agent"]).unwrap();
+        assert_eq!(agent.mode, Mode::Agent);
+
+        let serve = parse_args([
+            "--headless",
+            "--serve",
+            "127.0.0.1:9000",
+            "--token",
+            "secret",
+        ])
+        .unwrap();
+        assert_eq!(
+            serve.mode,
+            Mode::Serve {
+                addr: "127.0.0.1:9000".to_string(),
+                token: Some("secret".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn reject_invalid_combinations() {
+        assert!(parse_args(["--agent", "--dump", "text", "https://x"]).is_err());
+        assert!(parse_args(["--token", "abc"]).is_err());
+        assert!(parse_args(["--headless"]).is_err());
+        assert!(parse_args(["--viewport", "0x100"]).is_err());
+        assert!(parse_args(["--viewport", "bad"]).is_err());
+        assert!(parse_args(["--timeout", "0"]).is_err());
+        assert!(parse_args(["--unknown-flag"]).is_err());
+        assert!(parse_args(["--dump", "bogus", "https://x"]).is_err());
+    }
+
+    #[test]
+    fn parse_interactive_and_gui() {
+        let cfg = parse_args(["file:///tmp/test.html"]).unwrap();
+        assert_eq!(
+            cfg.mode,
+            Mode::Interactive {
+                url: Some("file:///tmp/test.html".to_string()),
+                gui: false
+            }
+        );
+        let cfg2 = parse_args(["--gui"]).unwrap();
+        assert_eq!(
+            cfg2.mode,
+            Mode::Interactive {
+                url: None,
+                gui: true
+            }
+        );
+    }
+
+    #[test]
+    fn parse_help_and_version() {
+        assert_eq!(parse_args(["--help"]).unwrap().mode, Mode::Help);
+        assert_eq!(parse_args(["-V"]).unwrap().mode, Mode::Version);
+    }
+
+    #[test]
+    fn parse_js_flags_and_defaults() {
+        let default_cfg = parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
+        assert!(!default_cfg.options.enable_js);
+        assert_eq!(default_cfg.options.js_mem_mb, DEFAULT_JS_MEM_MB);
+        assert_eq!(default_cfg.options.js_timeout_ms, DEFAULT_JS_TIMEOUT_MS);
+
+        let cfg = parse_args([
+            "--js",
+            "--js-mem",
+            "32",
+            "--js-timeout",
+            "500",
+            "--headless",
+            "--agent",
+        ])
+        .unwrap();
+        assert!(cfg.options.enable_js);
+        assert_eq!(cfg.options.js_mem_mb, 32);
+        assert_eq!(cfg.options.js_timeout_ms, 500);
+
+        let eq_cfg = parse_args([
+            "--js",
+            "--js-mem=8",
+            "--js-timeout=150",
+            "file:///tmp/x.html",
+        ])
+        .unwrap();
+        assert!(eq_cfg.options.enable_js);
+        assert_eq!(eq_cfg.options.js_mem_mb, 8);
+        assert_eq!(eq_cfg.options.js_timeout_ms, 150);
+    }
+
+    #[test]
+    fn reject_invalid_js_flags() {
+        assert!(parse_args(["--js-mem", "0"]).is_err());
+        assert!(parse_args(["--js-mem", "abc"]).is_err());
+        assert!(parse_args(["--js-mem"]).is_err());
+        assert!(parse_args(["--js-mem=0"]).is_err());
+        assert!(parse_args(["--js-timeout", "0"]).is_err());
+        assert!(parse_args(["--js-timeout", "nope"]).is_err());
+        assert!(parse_args(["--js-timeout"]).is_err());
+        assert!(parse_args(["--js-timeout=0"]).is_err());
+    }
+}

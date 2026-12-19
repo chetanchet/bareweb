@@ -1,0 +1,1595 @@
+use crate::dom::{Document, Node, NodeId, NodeKind};
+
+/// RGBA8 color value.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const BLACK: Self = Self { r: 0, g: 0, b: 0, a: 255 };
+    pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 255 };
+    pub const TRANSPARENT: Self = Self { r: 0, g: 0, b: 0, a: 0 };
+
+    #[inline]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    #[inline]
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self::BLACK
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    None,
+    Flex,
+    ListItem,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self::Inline
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl Default for TextAlign {
+    fn default() -> Self {
+        Self::Left
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub color: Color,
+    pub background: Option<Color>,
+    pub font_size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
+    pub margin_left: f32,
+    pub margin_right: f32,
+    pub padding_top: f32,
+    pub padding_bottom: f32,
+    pub padding_left: f32,
+    pub padding_right: f32,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub text_align: TextAlign,
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self {
+            display: Display::Inline,
+            color: Color::BLACK,
+            background: None,
+            font_size: 16.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            padding_top: 0.0,
+            padding_bottom: 0.0,
+            padding_left: 0.0,
+            padding_right: 0.0,
+            width: None,
+            height: None,
+            text_align: TextAlign::Left,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selector representation and matching (shared with dom::query_selector_all)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) enum AttrMatch {
+    Exists,
+    Equals(String),
+    Includes(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SimpleSelector {
+    pub tag: Option<String>,
+    pub universal: bool,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub attrs: Vec<(String, AttrMatch)>,
+    /// True if selector contains unsupported dynamic/pseudo-element qualifiers (e.g. `:hover`).
+    pub unmatchable_dynamic: bool,
+}
+
+impl SimpleSelector {
+    fn new() -> Self {
+        Self {
+            tag: None,
+            universal: false,
+            id: None,
+            classes: Vec::new(),
+            attrs: Vec::new(),
+            unmatchable_dynamic: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tag.is_none()
+            && !self.universal
+            && self.id.is_none()
+            && self.classes.is_empty()
+            && self.attrs.is_empty()
+            && !self.unmatchable_dynamic
+    }
+
+    fn specificity(&self) -> (u32, u32, u32) {
+        let ids = u32::from(self.id.is_some());
+        let classes = (self.classes.len() + self.attrs.len()) as u32;
+        let tags = u32::from(self.tag.is_some());
+        (ids, classes, tags)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Combinator {
+    Descendant,
+    Child,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ComplexSelector {
+    /// Stored left-to-right; `parts[i].1` is combinator connecting `parts[i]` to `parts[i+1]`.
+    pub parts: Vec<(SimpleSelector, Option<Combinator>)>,
+}
+
+impl ComplexSelector {
+    pub fn specificity(&self) -> (u32, u32, u32) {
+        let mut ids = 0u32;
+        let mut classes = 0u32;
+        let mut tags = 0u32;
+        for (s, _) in &self.parts {
+            let (i, c, t) = s.specificity();
+            ids += i;
+            classes += c;
+            tags += t;
+        }
+        (ids, classes, tags)
+    }
+}
+
+pub(crate) fn parse_selector_list(input: &str) -> Vec<ComplexSelector> {
+    let mut out = Vec::new();
+    for raw in split_top_level_commas(input) {
+        if let Some(sel) = parse_complex_selector(raw) {
+            out.push(sel);
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0;
+    let bytes = input.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b',' if bracket_depth == 0 && paren_depth == 0 => {
+                let s = input[start..i].trim();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_complex_selector(input: &str) -> Option<ComplexSelector> {
+    let mut parts: Vec<(SimpleSelector, Option<Combinator>)> = Vec::new();
+    let mut i = 0;
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pending_comb: Option<Combinator> = None;
+
+    while i < len {
+        // Skip whitespace
+        let had_ws = {
+            let ws_start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i > ws_start
+        };
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'>' {
+            pending_comb = Some(Combinator::Child);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'+' || bytes[i] == b'~' {
+            // Unsupported sibling combinators: mark whole selector unmatchable to avoid false matches.
+            let mut s = SimpleSelector::new();
+            s.unmatchable_dynamic = true;
+            return Some(ComplexSelector {
+                parts: vec![(s, None)],
+            });
+        }
+        if had_ws && !parts.is_empty() && pending_comb.is_none() {
+            pending_comb = Some(Combinator::Descendant);
+        }
+
+        let (simple, next_i) = parse_simple_selector(input, i);
+        if next_i == i {
+            // Unrecognized character: bail safely.
+            return None;
+        }
+        i = next_i;
+        if simple.is_empty() {
+            continue;
+        }
+        if let Some(comb) = pending_comb.take() {
+            if let Some(last) = parts.last_mut() {
+                last.1 = Some(comb);
+            }
+        }
+        parts.push((simple, None));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(ComplexSelector { parts })
+    }
+}
+
+fn parse_simple_selector(input: &str, start: usize) -> (SimpleSelector, usize) {
+    let mut sel = SimpleSelector::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b'>' || b == b'+' || b == b'~' || b == b',' {
+            break;
+        }
+        match b {
+            b'*' => {
+                sel.universal = true;
+                i += 1;
+            }
+            b'#' => {
+                i += 1;
+                let s = i;
+                while i < len && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                if i > s {
+                    sel.id = Some(input[s..i].to_string());
+                } else {
+                    sel.unmatchable_dynamic = true;
+                }
+            }
+            b'.' => {
+                i += 1;
+                let s = i;
+                while i < len && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                if i > s {
+                    sel.classes.push(input[s..i].to_string());
+                } else {
+                    sel.unmatchable_dynamic = true;
+                }
+            }
+            b'[' => {
+                i += 1;
+                let end = match input[i..].find(']') {
+                    Some(rel) => i + rel,
+                    None => {
+                        sel.unmatchable_dynamic = true;
+                        i = len;
+                        break;
+                    }
+                };
+                let inside = input[i..end].trim();
+                i = end + 1;
+                if let Some((attr_name, matcher)) = parse_attr_selector(inside) {
+                    sel.attrs.push((attr_name, matcher));
+                } else {
+                    sel.unmatchable_dynamic = true;
+                }
+            }
+            b':' => {
+                // Pseudo-class or pseudo-element.
+                i += 1;
+                let is_pseudo_el = i < len && bytes[i] == b':';
+                if is_pseudo_el {
+                    i += 1;
+                }
+                let s = i;
+                while i < len && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let name = input[s..i].to_ascii_lowercase();
+                // Skip optional functional args like :not(...)
+                if i < len && bytes[i] == b'(' {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < len && depth > 0 {
+                        if bytes[i] == b'(' {
+                            depth += 1;
+                        } else if bytes[i] == b')' {
+                            depth -= 1;
+                        }
+                        i += 1;
+                    }
+                }
+                // Treat pseudo-elements and interactive/unknown pseudo-classes as non-matching statically.
+                if is_pseudo_el
+                    || !matches!(name.as_str(), "link" | "root")
+                {
+                    sel.unmatchable_dynamic = true;
+                }
+            }
+            _ if is_ident_start(b) => {
+                let s = i;
+                while i < len && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                sel.tag = Some(input[s..i].to_ascii_lowercase());
+            }
+            _ => {
+                break;
+            }
+        }
+    }
+
+    (sel, i)
+}
+
+fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch)> {
+    let ops = ["~=", "^=", "$=", "*=", "="];
+    for op in ops {
+        if let Some(pos) = inside.find(op) {
+            let name = inside[..pos].trim().to_ascii_lowercase();
+            if name.is_empty() {
+                return None;
+            }
+            let raw_val = inside[pos + op.len()..].trim();
+            let val = strip_quotes(raw_val).to_string();
+            let matcher = match op {
+                "=" => AttrMatch::Equals(val),
+                "~=" => AttrMatch::Includes(val),
+                "^=" => AttrMatch::Prefix(val),
+                "$=" => AttrMatch::Suffix(val),
+                "*=" => AttrMatch::Contains(val),
+                _ => unreachable!(),
+            };
+            return Some((name, matcher));
+        }
+    }
+    let name = inside.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        None
+    } else {
+        Some((name, AttrMatch::Exists))
+    }
+}
+
+#[inline]
+fn strip_quotes(s: &str) -> &str {
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        if (bytes[0] == b'"' && bytes[s.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[s.len() - 1] == b'\'')
+        {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}
+
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'-'
+}
+
+#[inline]
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+pub(crate) fn matches_selector_list(doc: &Document, node_id: NodeId, list: &[ComplexSelector]) -> bool {
+    list.iter().any(|sel| matches_complex(doc, node_id, sel))
+}
+
+fn matches_complex(doc: &Document, node_id: NodeId, sel: &ComplexSelector) -> bool {
+    let n = sel.parts.len();
+    if n == 0 {
+        return false;
+    }
+    let Some((last_simple, _)) = sel.parts.last() else {
+        return false;
+    };
+    if !matches_simple(doc, node_id, last_simple) {
+        return false;
+    }
+    if n == 1 {
+        return true;
+    }
+    match_chain(doc, node_id, &sel.parts, n - 1)
+}
+
+fn match_chain(
+    doc: &Document,
+    current_id: NodeId,
+    parts: &[(SimpleSelector, Option<Combinator>)],
+    matched_idx: usize,
+) -> bool {
+    if matched_idx == 0 {
+        return true;
+    }
+    let prev_idx = matched_idx - 1;
+    let (prev_simple, comb) = &parts[prev_idx];
+    match comb {
+        Some(Combinator::Child) => {
+            if let Some(pid) = doc.parent(current_id) {
+                if matches_simple(doc, pid, prev_simple) {
+                    return match_chain(doc, pid, parts, prev_idx);
+                }
+            }
+            false
+        }
+        Some(Combinator::Descendant) | None => {
+            let mut anc = doc.parent(current_id);
+            while let Some(pid) = anc {
+                if matches_simple(doc, pid, prev_simple)
+                    && match_chain(doc, pid, parts, prev_idx)
+                {
+                    return true;
+                }
+                anc = doc.parent(pid);
+            }
+            false
+        }
+    }
+}
+
+fn matches_simple(doc: &Document, node_id: NodeId, sel: &SimpleSelector) -> bool {
+    if sel.unmatchable_dynamic {
+        return false;
+    }
+    let Some(node) = doc.get(node_id) else {
+        return false;
+    };
+    let NodeKind::Element { tag, attrs, .. } = &node.kind else {
+        return false;
+    };
+    if let Some(ref req_tag) = sel.tag {
+        if tag != req_tag {
+            return false;
+        }
+    }
+    if let Some(ref req_id) = sel.id {
+        let actual = attrs
+            .iter()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.as_str());
+        if actual != Some(req_id.as_str()) {
+            return false;
+        }
+    }
+    if !sel.classes.is_empty() {
+        let class_attr = attrs
+            .iter()
+            .find(|(k, _)| k == "class")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        for req_cls in &sel.classes {
+            if !class_attr.split_ascii_whitespace().any(|c| c == req_cls) {
+                return false;
+            }
+        }
+    }
+    for (attr_name, matcher) in &sel.attrs {
+        let Some((_, actual)) = attrs.iter().find(|(k, _)| k == attr_name) else {
+            return false;
+        };
+        let ok = match matcher {
+            AttrMatch::Exists => true,
+            AttrMatch::Equals(v) => actual == v,
+            AttrMatch::Includes(v) => actual.split_ascii_whitespace().any(|w| w == v),
+            AttrMatch::Prefix(v) => !v.is_empty() && actual.starts_with(v.as_str()),
+            AttrMatch::Suffix(v) => !v.is_empty() && actual.ends_with(v.as_str()),
+            AttrMatch::Contains(v) => !v.is_empty() && actual.contains(v.as_str()),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CSS Stylesheet & Declaration Parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Declaration {
+    property: String,
+    value: String,
+    important: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Rule {
+    selector: ComplexSelector,
+    declarations: Vec<Declaration>,
+    order: u32,
+}
+
+fn strip_css_comments(input: &str) -> String {
+    if !input.contains("/*") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("*/") {
+            rest = &after[end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_stylesheet(css: &str, next_order: &mut u32) -> Vec<Rule> {
+    let cleaned = strip_css_comments(css);
+    let mut rules = Vec::new();
+    parse_stylesheet_block(&cleaned, next_order, &mut rules);
+    rules
+}
+
+fn parse_stylesheet_block(css: &str, next_order: &mut u32, rules: &mut Vec<Rule>) {
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // At-rules (@media, @import, @font-face, @keyframes, ...)
+        if bytes[i] == b'@' {
+            let header_start = i;
+            let mut brace_pos = None;
+            let mut semi_pos = None;
+            while i < len {
+                if bytes[i] == b'{' {
+                    brace_pos = Some(i);
+                    break;
+                }
+                if bytes[i] == b';' {
+                    semi_pos = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(bp) = brace_pos {
+                let header = css[header_start..bp].trim().to_ascii_lowercase();
+                let block_end = find_matching_brace(css, bp);
+                let inner = &css[bp + 1..block_end];
+                // Unwrap @media screen / @media all / generic @media without print-only filter
+                if header.starts_with("@media") && !header.contains("print") {
+                    parse_stylesheet_block(inner, next_order, rules);
+                }
+                i = (block_end + 1).min(len);
+            } else if let Some(sp) = semi_pos {
+                i = sp + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        // Normal rule: selector { declarations }
+        let sel_start = i;
+        while i < len && bytes[i] != b'{' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let sel_text = css[sel_start..i].trim();
+        let block_end = find_matching_brace(css, i);
+        let decl_text = &css[i + 1..block_end];
+        i = (block_end + 1).min(len);
+
+        let declarations = parse_declarations(decl_text);
+        if declarations.is_empty() {
+            continue;
+        }
+        for selector in parse_selector_list(sel_text) {
+            rules.push(Rule {
+                selector,
+                declarations: declarations.clone(),
+                order: *next_order,
+            });
+            *next_order += 1;
+        }
+    }
+}
+
+fn find_matching_brace(s: &str, open_idx: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.len()
+}
+
+fn parse_declarations(block: &str) -> Vec<Declaration> {
+    let mut decls = Vec::new();
+    let mut start = 0;
+    let mut paren_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let bytes = block.as_bytes();
+
+    for i in 0..=bytes.len() {
+        let is_end = i == bytes.len();
+        if !is_end {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if b == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    in_quote = Some(b);
+                    continue;
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    continue;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    continue;
+                }
+                b';' if paren_depth == 0 => {}
+                _ => continue,
+            }
+        }
+        let part = block[start..i].trim();
+        start = i + 1;
+        if part.is_empty() {
+            continue;
+        }
+        let Some(colon) = part.find(':') else {
+            continue;
+        };
+        let prop = part[..colon].trim().to_ascii_lowercase();
+        if prop.is_empty() {
+            continue;
+        }
+        let raw_val = part[colon + 1..].trim();
+        let (val, important) = extract_important(raw_val);
+        if val.is_empty() {
+            continue;
+        }
+        decls.push(Declaration {
+            property: prop,
+            value: val.to_string(),
+            important,
+        });
+    }
+    decls
+}
+
+fn extract_important(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if let Some(pos) = trimmed.rfind('!') {
+        let flag = trimmed[pos + 1..].trim();
+        if flag.eq_ignore_ascii_case("important") {
+            return (trimmed[..pos].trim(), true);
+        }
+    }
+    (trimmed, false)
+}
+
+// ---------------------------------------------------------------------------
+// Cascade & Style Application
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Priority {
+    important: bool,
+    inline: bool,
+    id_count: u32,
+    class_count: u32,
+    tag_count: u32,
+    order: u32,
+}
+
+#[derive(Default)]
+struct WinnerMap {
+    display: Option<(Priority, String)>,
+    color: Option<(Priority, String)>,
+    background: Option<(Priority, String)>,
+    font_size: Option<(Priority, String)>,
+    font_weight: Option<(Priority, String)>,
+    font_style: Option<(Priority, String)>,
+    text_decoration: Option<(Priority, String)>,
+    text_align: Option<(Priority, String)>,
+    margin_top: Option<(Priority, String)>,
+    margin_right: Option<(Priority, String)>,
+    margin_bottom: Option<(Priority, String)>,
+    margin_left: Option<(Priority, String)>,
+    padding_top: Option<(Priority, String)>,
+    padding_right: Option<(Priority, String)>,
+    padding_bottom: Option<(Priority, String)>,
+    padding_left: Option<(Priority, String)>,
+    width: Option<(Priority, String)>,
+    height: Option<(Priority, String)>,
+}
+
+impl WinnerMap {
+    fn set(slot: &mut Option<(Priority, String)>, prio: Priority, val: &str) {
+        if slot.as_ref().map(|(p, _)| prio >= *p).unwrap_or(true) {
+            *slot = Some((prio, val.to_string()));
+        }
+    }
+
+    fn apply_decl(&mut self, decl: &Declaration, base_prio: Priority) {
+        let prio = Priority {
+            important: decl.important,
+            ..base_prio
+        };
+        let v = decl.value.as_str();
+        match decl.property.as_str() {
+            "display" => Self::set(&mut self.display, prio, v),
+            "color" => Self::set(&mut self.color, prio, v),
+            "background-color" | "background" => Self::set(&mut self.background, prio, v),
+            "font-size" => Self::set(&mut self.font_size, prio, v),
+            "font-weight" => Self::set(&mut self.font_weight, prio, v),
+            "font-style" => Self::set(&mut self.font_style, prio, v),
+            "text-decoration" | "text-decoration-line" => {
+                Self::set(&mut self.text_decoration, prio, v)
+            }
+            "text-align" => Self::set(&mut self.text_align, prio, v),
+            "margin" => {
+                let (t, r, b, l) = expand_box_shorthand(v);
+                if let Some(x) = t {
+                    Self::set(&mut self.margin_top, prio, x);
+                }
+                if let Some(x) = r {
+                    Self::set(&mut self.margin_right, prio, x);
+                }
+                if let Some(x) = b {
+                    Self::set(&mut self.margin_bottom, prio, x);
+                }
+                if let Some(x) = l {
+                    Self::set(&mut self.margin_left, prio, x);
+                }
+            }
+            "margin-top" => Self::set(&mut self.margin_top, prio, v),
+            "margin-right" => Self::set(&mut self.margin_right, prio, v),
+            "margin-bottom" => Self::set(&mut self.margin_bottom, prio, v),
+            "margin-left" => Self::set(&mut self.margin_left, prio, v),
+            "padding" => {
+                let (t, r, b, l) = expand_box_shorthand(v);
+                if let Some(x) = t {
+                    Self::set(&mut self.padding_top, prio, x);
+                }
+                if let Some(x) = r {
+                    Self::set(&mut self.padding_right, prio, x);
+                }
+                if let Some(x) = b {
+                    Self::set(&mut self.padding_bottom, prio, x);
+                }
+                if let Some(x) = l {
+                    Self::set(&mut self.padding_left, prio, x);
+                }
+            }
+            "padding-top" => Self::set(&mut self.padding_top, prio, v),
+            "padding-right" => Self::set(&mut self.padding_right, prio, v),
+            "padding-bottom" => Self::set(&mut self.padding_bottom, prio, v),
+            "padding-left" => Self::set(&mut self.padding_left, prio, v),
+            "width" => Self::set(&mut self.width, prio, v),
+            "height" => Self::set(&mut self.height, prio, v),
+            _ => {}
+        }
+    }
+}
+
+fn expand_box_shorthand(val: &str) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
+    let parts: Vec<&str> = val.split_ascii_whitespace().collect();
+    match parts.len() {
+        1 => (Some(parts[0]), Some(parts[0]), Some(parts[0]), Some(parts[0])),
+        2 => (Some(parts[0]), Some(parts[1]), Some(parts[0]), Some(parts[1])),
+        3 => (Some(parts[0]), Some(parts[1]), Some(parts[2]), Some(parts[1])),
+        4.. => (Some(parts[0]), Some(parts[1]), Some(parts[2]), Some(parts[3])),
+        _ => (None, None, None, None),
+    }
+}
+
+/// Applies user-agent defaults, external stylesheets, `<style>` elements, and inline
+/// `style="..."` attributes to every element node in `doc`.
+pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
+    let mut next_order = 1u32;
+    let mut rules: Vec<Rule> = Vec::new();
+
+    for css in external_stylesheets {
+        rules.extend(parse_stylesheet(css, &mut next_order));
+    }
+
+    // Collect <style> element text in document order.
+    let style_nodes = doc.find_all_by_tag("style");
+    for sid in style_nodes {
+        let mut css = String::new();
+        for &child in doc.children(sid) {
+            if let Some(NodeKind::Text(t)) = doc.get(child).map(|n| &n.kind) {
+                css.push_str(t);
+            }
+        }
+        rules.extend(parse_stylesheet(&css, &mut next_order));
+    }
+
+    // Walk tree top-down iteratively so children inherit computed styles from parents.
+    let root_style = ComputedStyle::default();
+    let mut stack: Vec<(NodeId, ComputedStyle)> = Vec::new();
+    for &child in doc.children(doc.root).iter().rev() {
+        stack.push((child, root_style.clone()));
+    }
+
+    while let Some((node_id, parent_style)) = stack.pop() {
+        let (tag, inline_style, has_hidden_attr) = match doc.get(node_id) {
+            Some(Node {
+                kind: NodeKind::Element { tag, attrs, .. },
+                ..
+            }) => {
+                let inline = attrs
+                    .iter()
+                    .find(|(k, _)| k == "style")
+                    .map(|(_, v)| v.clone());
+                let hidden = attrs.iter().any(|(k, _)| k == "hidden");
+                (tag.clone(), inline, hidden)
+            }
+            _ => continue,
+        };
+
+        let mut style = ua_default_style(&tag, &parent_style, has_hidden_attr);
+        let mut winners = WinnerMap::default();
+
+        for rule in &rules {
+            if matches_complex(doc, node_id, &rule.selector) {
+                let (id_count, class_count, tag_count) = rule.selector.specificity();
+                let prio = Priority {
+                    important: false,
+                    inline: false,
+                    id_count,
+                    class_count,
+                    tag_count,
+                    order: rule.order,
+                };
+                for decl in &rule.declarations {
+                    winners.apply_decl(decl, prio);
+                }
+            }
+        }
+
+        if let Some(ref inline_css) = inline_style {
+            let cleaned = strip_css_comments(inline_css);
+            let decls = parse_declarations(&cleaned);
+            let prio = Priority {
+                important: false,
+                inline: true,
+                id_count: 0,
+                class_count: 0,
+                tag_count: 0,
+                order: next_order,
+            };
+            next_order += 1;
+            for decl in &decls {
+                winners.apply_decl(decl, prio);
+            }
+        }
+
+        apply_winners(&mut style, &winners, parent_style.font_size);
+
+        if let Some(NodeKind::Element { computed, .. }) =
+            doc.get_mut(node_id).map(|n| &mut n.kind)
+        {
+            *computed = style.clone();
+        }
+
+        let children: Vec<NodeId> = doc.children(node_id).to_vec();
+        for child in children.into_iter().rev() {
+            stack.push((child, style.clone()));
+        }
+    }
+}
+
+fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> ComputedStyle {
+    let mut s = ComputedStyle {
+        display: Display::Inline,
+        color: parent.color,
+        background: None,
+        font_size: parent.font_size,
+        bold: parent.bold,
+        italic: parent.italic,
+        underline: parent.underline,
+        text_align: parent.text_align,
+        ..ComputedStyle::default()
+    };
+
+    match tag {
+        "head" | "script" | "style" | "meta" | "link" | "title" | "base" | "template"
+        | "param" | "source" | "track" | "area" | "datalist" => {
+            s.display = Display::None;
+        }
+        "html" => {
+            s.display = Display::Block;
+            s.font_size = 16.0;
+        }
+        "body" => {
+            s.display = Display::Block;
+            s.background = Some(Color::WHITE);
+            s.margin_top = 8.0;
+            s.margin_bottom = 8.0;
+            s.margin_left = 8.0;
+            s.margin_right = 8.0;
+        }
+        "h1" => {
+            s.display = Display::Block;
+            s.font_size = 32.0;
+            s.bold = true;
+            s.margin_top = 16.0;
+            s.margin_bottom = 12.0;
+        }
+        "h2" => {
+            s.display = Display::Block;
+            s.font_size = 24.0;
+            s.bold = true;
+            s.margin_top = 14.0;
+            s.margin_bottom = 10.0;
+        }
+        "h3" => {
+            s.display = Display::Block;
+            s.font_size = 18.72;
+            s.bold = true;
+            s.margin_top = 12.0;
+            s.margin_bottom = 8.0;
+        }
+        "h4" => {
+            s.display = Display::Block;
+            s.font_size = 16.0;
+            s.bold = true;
+            s.margin_top = 10.0;
+            s.margin_bottom = 8.0;
+        }
+        "h5" => {
+            s.display = Display::Block;
+            s.font_size = 13.28;
+            s.bold = true;
+            s.margin_top = 8.0;
+            s.margin_bottom = 6.0;
+        }
+        "h6" => {
+            s.display = Display::Block;
+            s.font_size = 10.72;
+            s.bold = true;
+            s.margin_top = 8.0;
+            s.margin_bottom = 6.0;
+        }
+        "p" => {
+            s.display = Display::Block;
+            s.margin_top = 10.0;
+            s.margin_bottom = 10.0;
+        }
+        "ul" | "ol" => {
+            s.display = Display::Block;
+            s.margin_top = 10.0;
+            s.margin_bottom = 10.0;
+            s.padding_left = 24.0;
+        }
+        "li" => {
+            s.display = Display::ListItem;
+            s.margin_top = 2.0;
+            s.margin_bottom = 2.0;
+        }
+        "blockquote" => {
+            s.display = Display::Block;
+            s.margin_top = 10.0;
+            s.margin_bottom = 10.0;
+            s.margin_left = 24.0;
+            s.margin_right = 24.0;
+        }
+        "pre" => {
+            s.display = Display::Block;
+            s.margin_top = 10.0;
+            s.margin_bottom = 10.0;
+            s.padding_top = 6.0;
+            s.padding_bottom = 6.0;
+            s.padding_left = 8.0;
+            s.padding_right = 8.0;
+            s.background = Some(Color::rgb(245, 245, 245));
+        }
+        "hr" => {
+            s.display = Display::Block;
+            s.margin_top = 8.0;
+            s.margin_bottom = 8.0;
+        }
+        "div" | "section" | "article" | "nav" | "header" | "footer" | "main" | "aside"
+        | "form" | "fieldset" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "figure"
+        | "figcaption" | "address" | "details" | "summary" | "dl" | "dt" | "dd" | "hgroup"
+        | "noscript" | "center" => {
+            s.display = Display::Block;
+        }
+        "a" => {
+            s.color = Color::rgb(0, 0, 238);
+            s.underline = true;
+        }
+        "b" | "strong" | "th" => {
+            s.bold = true;
+        }
+        "em" | "i" | "cite" | "dfn" | "var" => {
+            s.italic = true;
+        }
+        "u" | "ins" => {
+            s.underline = true;
+        }
+        "small" => {
+            s.font_size = (parent.font_size * 0.83).max(8.0);
+        }
+        "button" | "input" | "select" | "textarea" => {
+            s.display = Display::Inline;
+            s.color = Color::BLACK;
+            s.padding_top = 2.0;
+            s.padding_bottom = 2.0;
+            s.padding_left = 6.0;
+            s.padding_right = 6.0;
+        }
+        _ => {}
+    }
+
+    if hidden_attr {
+        s.display = Display::None;
+    }
+
+    s
+}
+
+fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32) {
+    // Font size first so `em` units below resolve against the element's own font size.
+    if let Some((_, val)) = &w.font_size {
+        if let Some(fs) = parse_font_size(val, parent_font_size) {
+            style.font_size = fs;
+        }
+    }
+    let elem_fs = style.font_size;
+
+    if let Some((_, val)) = &w.display {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "block" | "flow-root" | "table" | "grid" => style.display = Display::Block,
+            "inline" | "inline-block" | "inline-flex" => style.display = Display::Inline,
+            "none" => style.display = Display::None,
+            "flex" => style.display = Display::Flex,
+            "list-item" => style.display = Display::ListItem,
+            _ => {}
+        }
+    }
+    if let Some((_, val)) = &w.color {
+        if let Some(c) = parse_color(val) {
+            style.color = c;
+        }
+    }
+    if let Some((_, val)) = &w.background {
+        let lower = val.trim().to_ascii_lowercase();
+        if lower == "none" || lower == "transparent" {
+            style.background = None;
+        } else if let Some(c) = parse_background_color(val) {
+            style.background = Some(c);
+        }
+    }
+    if let Some((_, val)) = &w.font_weight {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "bold" | "bolder" | "600" | "700" | "800" | "900" => style.bold = true,
+            "normal" | "lighter" | "100" | "200" | "300" | "400" | "500" => style.bold = false,
+            _ => {}
+        }
+    }
+    if let Some((_, val)) = &w.font_style {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "italic" | "oblique" => style.italic = true,
+            "normal" => style.italic = false,
+            _ => {}
+        }
+    }
+    if let Some((_, val)) = &w.text_decoration {
+        let lower = val.trim().to_ascii_lowercase();
+        if lower.contains("underline") {
+            style.underline = true;
+        } else if lower.contains("none") {
+            style.underline = false;
+        }
+    }
+    if let Some((_, val)) = &w.text_align {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "left" | "start" => style.text_align = TextAlign::Left,
+            "center" => style.text_align = TextAlign::Center,
+            "right" | "end" => style.text_align = TextAlign::Right,
+            "justify" => style.text_align = TextAlign::Justify,
+            _ => {}
+        }
+    }
+
+    if let Some((_, v)) = &w.margin_top {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
+            style.margin_top = px;
+        }
+    }
+    if let Some((_, v)) = &w.margin_right {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.margin_right = px;
+        }
+    }
+    if let Some((_, v)) = &w.margin_bottom {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
+            style.margin_bottom = px;
+        }
+    }
+    if let Some((_, v)) = &w.margin_left {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.margin_left = px;
+        }
+    }
+
+    if let Some((_, v)) = &w.padding_top {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
+            style.padding_top = px;
+        }
+    }
+    if let Some((_, v)) = &w.padding_right {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.padding_right = px;
+        }
+    }
+    if let Some((_, v)) = &w.padding_bottom {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
+            style.padding_bottom = px;
+        }
+    }
+    if let Some((_, v)) = &w.padding_left {
+        if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.padding_left = px;
+        }
+    }
+
+    if let Some((_, v)) = &w.width {
+        if v.trim().eq_ignore_ascii_case("auto") {
+            style.width = None;
+        } else if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.width = Some(px);
+        }
+    }
+    if let Some((_, v)) = &w.height {
+        if v.trim().eq_ignore_ascii_case("auto") {
+            style.height = None;
+        } else if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
+            style.height = Some(px);
+        }
+    }
+}
+
+fn parse_background_color(val: &str) -> Option<Color> {
+    if let Some(c) = parse_color(val) {
+        return Some(c);
+    }
+    // Shorthand like `background: #f0f0f0 no-repeat center`
+    for token in val.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("transparent") || token.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        if let Some(c) = parse_color(token) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn parse_font_size(val: &str, parent_font_size: f32) -> Option<f32> {
+    let lower = val.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "xx-small" => Some(9.0),
+        "x-small" => Some(10.0),
+        "small" => Some(13.0),
+        "medium" => Some(16.0),
+        "large" => Some(18.0),
+        "x-large" => Some(24.0),
+        "xx-large" => Some(32.0),
+        "smaller" => Some((parent_font_size * 0.83).max(8.0)),
+        "larger" => Some(parent_font_size * 1.2),
+        _ => parse_length(&lower, parent_font_size, 16.0, parent_font_size),
+    }
+}
+
+fn parse_length(val: &str, em_base: f32, rem_base: f32, pct_base: f32) -> Option<f32> {
+    let s = val.trim().to_ascii_lowercase();
+    if s == "0" {
+        return Some(0.0);
+    }
+    if let Some(num) = s.strip_suffix("px") {
+        return num.trim().parse::<f32>().ok();
+    }
+    if let Some(num) = s.strip_suffix("rem") {
+        return num.trim().parse::<f32>().ok().map(|n| n * rem_base);
+    }
+    if let Some(num) = s.strip_suffix("em") {
+        return num.trim().parse::<f32>().ok().map(|n| n * em_base);
+    }
+    if let Some(num) = s.strip_suffix("pt") {
+        return num.trim().parse::<f32>().ok().map(|n| n * (4.0 / 3.0));
+    }
+    if let Some(num) = s.strip_suffix('%') {
+        return num.trim().parse::<f32>().ok().map(|n| n * pct_base / 100.0);
+    }
+    s.parse::<f32>().ok()
+}
+
+/// Parses CSS colors: named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`.
+pub fn parse_color(input: &str) -> Option<Color> {
+    let s = input.trim().to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        return parse_hex_color(hex);
+    }
+    if let Some(inner) = s.strip_prefix("rgba(").and_then(|r| r.strip_suffix(')')) {
+        return parse_rgb_func(inner);
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
+        return parse_rgb_func(inner);
+    }
+    parse_named_color(&s)
+}
+
+fn parse_hex_color(hex: &str) -> Option<Color> {
+    let b = hex.as_bytes();
+    match b.len() {
+        3 => {
+            let r = hex_digit(b[0])?;
+            let g = hex_digit(b[1])?;
+            let bl = hex_digit(b[2])?;
+            Some(Color::rgb(r * 17, g * 17, bl * 17))
+        }
+        4 => {
+            let r = hex_digit(b[0])?;
+            let g = hex_digit(b[1])?;
+            let bl = hex_digit(b[2])?;
+            let a = hex_digit(b[3])?;
+            Some(Color::rgba(r * 17, g * 17, bl * 17, a * 17))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let bl = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Color::rgb(r, g, bl))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let bl = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Color::rgba(r, g, bl, a))
+        }
+        _ => None,
+    }
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_rgb_func(inner: &str) -> Option<Color> {
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let parse_chan = |s: &str| -> Option<u8> {
+        if let Some(pct) = s.strip_suffix('%') {
+            let v = pct.parse::<f32>().ok()?;
+            Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
+        } else {
+            let v = s.parse::<f32>().ok()?;
+            Some(v.clamp(0.0, 255.0).round() as u8)
+        }
+    };
+    let r = parse_chan(parts[0])?;
+    let g = parse_chan(parts[1])?;
+    let b = parse_chan(parts[2])?;
+    let a = if parts.len() >= 4 {
+        let s = parts[3];
+        if let Some(pct) = s.strip_suffix('%') {
+            let v = pct.parse::<f32>().ok()?;
+            (v.clamp(0.0, 100.0) * 2.55).round() as u8
+        } else {
+            let v = s.parse::<f32>().ok()?;
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    } else {
+        255
+    };
+    Some(Color::rgba(r, g, b, a))
+}
+
+fn parse_named_color(name: &str) -> Option<Color> {
+    let c = match name {
+        "transparent" => Color::TRANSPARENT,
+        "black" => Color::rgb(0, 0, 0),
+        "white" => Color::rgb(255, 255, 255),
+        "red" => Color::rgb(255, 0, 0),
+        "green" => Color::rgb(0, 128, 0),
+        "lime" => Color::rgb(0, 255, 0),
+        "blue" => Color::rgb(0, 0, 255),
+        "yellow" => Color::rgb(255, 255, 0),
+        "cyan" | "aqua" => Color::rgb(0, 255, 255),
+        "magenta" | "fuchsia" => Color::rgb(255, 0, 255),
+        "silver" => Color::rgb(192, 192, 192),
+        "gray" | "grey" => Color::rgb(128, 128, 128),
+        "darkgray" | "darkgrey" => Color::rgb(169, 169, 169),
+        "lightgray" | "lightgrey" => Color::rgb(211, 211, 211),
+        "dimgray" | "dimgrey" => Color::rgb(105, 105, 105),
+        "maroon" => Color::rgb(128, 0, 0),
+        "olive" => Color::rgb(128, 128, 0),
+        "purple" => Color::rgb(128, 0, 128),
+        "teal" => Color::rgb(0, 128, 128),
+        "navy" => Color::rgb(0, 0, 128),
+        "orange" => Color::rgb(255, 165, 0),
+        "orangered" => Color::rgb(255, 69, 0),
+        "gold" => Color::rgb(255, 215, 0),
+        "pink" => Color::rgb(255, 192, 203),
+        "hotpink" => Color::rgb(255, 105, 180),
+        "deeppink" => Color::rgb(255, 20, 147),
+        "brown" => Color::rgb(165, 42, 42),
+        "crimson" => Color::rgb(220, 20, 60),
+        "coral" => Color::rgb(255, 127, 80),
+        "salmon" => Color::rgb(250, 128, 114),
+        "tomato" => Color::rgb(255, 99, 71),
+        "indigo" => Color::rgb(75, 0, 130),
+        "violet" => Color::rgb(238, 130, 238),
+        "lavender" => Color::rgb(230, 230, 250),
+        "plum" => Color::rgb(221, 160, 221),
+        "darkblue" => Color::rgb(0, 0, 139),
+        "lightblue" => Color::rgb(173, 216, 230),
+        "skyblue" => Color::rgb(135, 206, 235),
+        "steelblue" => Color::rgb(70, 130, 180),
+        "royalblue" => Color::rgb(65, 105, 225),
+        "dodgerblue" => Color::rgb(30, 144, 255),
+        "darkgreen" => Color::rgb(0, 100, 0),
+        "lightgreen" => Color::rgb(144, 238, 144),
+        "forestgreen" => Color::rgb(34, 139, 34),
+        "seagreen" => Color::rgb(46, 139, 87),
+        "darkred" => Color::rgb(139, 0, 0),
+        "firebrick" => Color::rgb(178, 34, 34),
+        "beige" => Color::rgb(245, 245, 220),
+        "ivory" => Color::rgb(255, 255, 240),
+        "linen" => Color::rgb(250, 240, 230),
+        "wheat" => Color::rgb(245, 222, 179),
+        "tan" => Color::rgb(210, 180, 140),
+        "khaki" => Color::rgb(240, 230, 140),
+        "chocolate" => Color::rgb(210, 105, 30),
+        "sienna" => Color::rgb(160, 82, 45),
+        "slategray" | "slategrey" => Color::rgb(112, 128, 144),
+        "lightslategray" | "lightslategrey" => Color::rgb(119, 136, 153),
+        "darkslategray" | "darkslategrey" => Color::rgb(47, 79, 79),
+        "whitesmoke" => Color::rgb(245, 245, 245),
+        "ghostwhite" => Color::rgb(248, 248, 255),
+        "snow" => Color::rgb(255, 250, 250),
+        "aliceblue" => Color::rgb(240, 248, 255),
+        "rebeccapurple" => Color::rgb(102, 51, 153),
+        _ => return None,
+    };
+    Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html::parse_html;
+
+    #[test]
+    fn parses_colors() {
+        assert_eq!(parse_color("red"), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(parse_color("#0f8"), Some(Color::rgb(0, 255, 136)));
+        assert_eq!(parse_color("#112233"), Some(Color::rgb(17, 34, 51)));
+        assert_eq!(parse_color("#11223380"), Some(Color::rgba(17, 34, 51, 128)));
+        assert_eq!(parse_color("rgb(10, 20, 30)"), Some(Color::rgb(10, 20, 30)));
+        assert_eq!(parse_color("rgba(10, 20, 30, 0.5)"), Some(Color::rgba(10, 20, 30, 128)));
+        assert_eq!(parse_color("transparent"), Some(Color::TRANSPARENT));
+        assert_eq!(parse_color("notacolor"), None);
+    }
+
+    #[test]
+    fn cascade_specificity_important_and_inline() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                /* comment */
+                p { color: blue; font-size: 16px; margin: 10px 20px; }
+                .highlight { color: green; padding: 4px 8px 12px; }
+                #hero { color: purple; }
+                .forced { color: red !important; }
+                a:hover { color: orange; }
+            </style></head><body>
+                <p id="hero" class="highlight" style="color: black">One</p>
+                <p class="forced" style="color: black">Two</p>
+                <p class="highlight" style="font-size: 1.5em">Three</p>
+                <a href="/">Link</a>
+                <script>var x = 1;</script>
+            </body></html>"#,
+        );
+        apply_styles(&mut doc, &["p { margin-top: 2px; }"]);
+
+        let hero = doc.query_selector("#hero").unwrap();
+        let hs = doc.get(hero).unwrap().computed().unwrap();
+        assert_eq!(hs.color, Color::BLACK); // inline beats #id
+        assert_eq!(hs.margin_top, 10.0); // <style> overrides external
+        assert_eq!(hs.margin_left, 20.0);
+        assert_eq!(hs.padding_top, 4.0);
+        assert_eq!(hs.padding_left, 8.0);
+        assert_eq!(hs.padding_bottom, 12.0);
+
+        let forced = doc.query_selector(".forced").unwrap();
+        assert_eq!(doc.get(forced).unwrap().computed().unwrap().color, Color::rgb(255, 0, 0));
+
+        let ps = doc.query_selector_all("p");
+        assert_eq!(doc.get(ps[2]).unwrap().computed().unwrap().font_size, 24.0);
+
+        let a = doc.query_selector("a").unwrap();
+        let a_s = doc.get(a).unwrap().computed().unwrap();
+        assert_eq!(a_s.color, Color::rgb(0, 0, 238)); // :hover did not match
+        assert!(a_s.underline);
+
+        let script = doc.query_selector("script").unwrap();
+        assert_eq!(doc.get(script).unwrap().computed().unwrap().display, Display::None);
+    }
+
+    #[test]
+    fn ua_defaults_and_inheritance() {
+        let mut doc = parse_html(
+            r#"<html><body>
+                <div style="color: navy; font-size: 20px; text-align: center;">
+                    <span>Child</span>
+                </div>
+                <h1>Title</h1>
+                <ul><li>Item</li></ul>
+                <b>Bold</b><em>Italic</em>
+            </body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        let span = doc.query_selector("span").unwrap();
+        let ss = doc.get(span).unwrap().computed().unwrap();
+        assert_eq!(ss.color, Color::rgb(0, 0, 128));
+        assert_eq!(ss.font_size, 20.0);
+        assert_eq!(ss.text_align, TextAlign::Center);
+
+        let h1 = doc.query_selector("h1").unwrap();
+        let hs = doc.get(h1).unwrap().computed().unwrap();
+        assert_eq!(hs.display, Display::Block);
+        assert_eq!(hs.font_size, 32.0);
+        assert!(hs.bold);
+
+        let li = doc.query_selector("li").unwrap();
+        assert_eq!(doc.get(li).unwrap().computed().unwrap().display, Display::ListItem);
+
+        let b = doc.query_selector("b").unwrap();
+        assert!(doc.get(b).unwrap().computed().unwrap().bold);
+        let em = doc.query_selector("em").unwrap();
+        assert!(doc.get(em).unwrap().computed().unwrap().italic);
+    }
+
+    #[test]
+    fn media_rules_screen_vs_print() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                @media screen { .box { display: flex; background: #eee; } }
+                @media print { .box { display: none; } }
+                @font-face { font-family: "x"; }
+            </style></head><body><div class="box">Hi</div></body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        let b = doc.query_selector(".box").unwrap();
+        let bs = doc.get(b).unwrap().computed().unwrap();
+        assert_eq!(bs.display, Display::Flex);
+        assert_eq!(bs.background, Some(Color::rgb(238, 238, 238)));
+    }
+}
