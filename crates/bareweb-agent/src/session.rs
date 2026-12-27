@@ -558,12 +558,12 @@ impl BrowserSession {
         self.render_screenshot_with_chrome(path, false)
     }
 
-    /// Render the current page layout to a `.png` or `.ppm` file, optionally with a browser chrome bar.
-    pub fn render_screenshot_with_chrome(
+    /// Render the current page layout to PNG or PPM bytes.
+    pub fn render_screenshot_bytes(
         &self,
-        path: &str,
+        format: &str,
         with_chrome: bool,
-    ) -> Result<usize, AgentError> {
+    ) -> Result<Vec<u8>, AgentError> {
         let layout = self.layout.as_ref().ok_or(AgentError::NoDocument)?;
         let bg = bareweb_dom::Color {
             r: 255,
@@ -586,22 +586,38 @@ impl BrowserSession {
             draw_chrome_bar(&mut fb, &self.current_url, &status, blocked);
         }
 
+        match format.to_ascii_lowercase().as_str() {
+            "png" => Ok(fb.to_png()),
+            "ppm" => Ok(fb.to_ppm()),
+            other => Err(AgentError::UnsupportedFormat(format!(
+                "'{}' (expected png or ppm)",
+                other
+            ))),
+        }
+    }
+
+    /// Render the current page layout to a `.png` or `.ppm` file, optionally with a browser chrome bar.
+    pub fn render_screenshot_with_chrome(
+        &self,
+        path: &str,
+        with_chrome: bool,
+    ) -> Result<usize, AgentError> {
         let ext = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        let bytes = match ext.as_str() {
-            "png" => fb.to_png(),
-            "ppm" => fb.to_ppm(),
-            other => {
-                return Err(AgentError::UnsupportedFormat(format!(
+        let bytes = self.render_screenshot_bytes(&ext, with_chrome).map_err(|err| {
+            if matches!(err, AgentError::UnsupportedFormat(_)) {
+                AgentError::UnsupportedFormat(format!(
                     "'{}' (expected .png or .ppm)",
-                    other
-                )))
+                    ext
+                ))
+            } else {
+                err
             }
-        };
+        })?;
 
         if let Some(parent) = Path::new(path).parent() {
             if !parent.as_os_str().is_empty() {

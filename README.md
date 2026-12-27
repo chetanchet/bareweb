@@ -16,8 +16,8 @@ Six compact workspace crates, each pure Rust `std` with zero external Cargo depe
 | `bareweb-layout` | CPU-only block/inline layout engine, built-in bitmap font, RGBA8 software framebuffer, hit-testing, chrome bar, pure-Rust PNG & PPM encoders | None (`std` only) |
 | `bareweb-js` | Opt-in sandboxed **QuickJS-ng `v0.18.0`** engine (vendored core only; NO `quickjs-libc`/`os`/`std`) with live DOM/Web API bridge, timers, in-memory storage, and `bareweb-net`-routed `fetch()` | None (`std` only; vendored MIT C core) |
 | `bareweb-net` | Privacy-first HTTP/1.1 + HTTPS client (strict TLS cert/SNI/hostname verification), gzip/deflate/brotli decoding, charset detection, built-in tracker/ad blocklist, tracking query parameter stripper, in-memory cookie jar, `file://` & `data:` support | None (`std` only; system `libssl`/`libcrypto`/`libz`/`libbrotlidec`) |
-| `bareweb-agent` | RFC 8259 JSON parser/serializer, stateful `BrowserSession` (history, navigation, click/fill/submit, CSS fetching, screenshots, opt-in JS), JSON-RPC stdio loop, loopback-only HTTP control API | None (`std` only) |
-| `bareweb-cli` | `bareweb` binary: hand-written arg parser, interactive terminal browser (single-key TTY / line prompt), headless dump/screenshot/agent/serve modes | None (`std` only) |
+| `bareweb-agent` | RFC 8259 JSON parser/serializer, stateful `BrowserSession` (history, navigation, click/fill/submit, CSS fetching, screenshots, opt-in JS), JSON-RPC stdio loop, loopback-only HTTP control API, MCP stdio server | None (`std` only) |
+| `bareweb-cli` | `bareweb` binary: hand-written arg parser, interactive terminal browser (single-key TTY / line prompt), headless dump/screenshot/agent/serve modes, `bareweb mcp` | None (`std` only) |
 
 ---
 
@@ -186,6 +186,55 @@ curl -X POST http://127.0.0.1:8765/rpc \
   -d '{"id":1,"method":"navigate","params":{"url":"file:///path/to/page.html"}}'
 ```
 
+### MCP server (`bareweb mcp`)
+
+`bareweb mcp` runs a Model Context Protocol server over stdio so Cursor, Claude Code, Codex, and other MCP clients can drive the same `bareweb-agent` session. Messages are newline-delimited JSON-RPC 2.0. **stdout is reserved for MCP**; logs and `--stats` go to stderr. `--profile privacy|compat` and `--js` / `--no-js` work the same way as the other headless modes.
+
+```bash
+bareweb mcp
+bareweb mcp --profile compat
+bareweb mcp --profile privacy --js
+bareweb mcp --profile compat --no-js --viewport 1280x720
+```
+
+Exposed tools: `navigate`, `back`, `forward`, `reload`, `snapshot`, `click`, `fill`, `submit`, `extract_links`, `extract_text`, `set_viewport`, `screenshot`, `eval`, `console`, `wait_timers`, `stats`, `cookies_clear`, `block_domain`.
+
+`screenshot` returns standard MCP image content (`type: "image"`, base64 PNG, `mimeType: "image/png"`) unless `path` is set, in which case the image is written to that `.png` / `.ppm` file.
+
+Cursor (`.cursor/mcp.json` or Settings → MCP):
+
+```json
+{
+  "mcpServers": {
+    "bareweb": {
+      "command": "/absolute/path/to/bareweb",
+      "args": ["mcp", "--profile", "privacy"]
+    }
+  }
+}
+```
+
+Claude Code:
+
+```bash
+claude mcp add bareweb -- /absolute/path/to/bareweb mcp --profile privacy
+```
+
+Or in project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "bareweb": {
+      "command": "/absolute/path/to/bareweb",
+      "args": ["mcp", "--profile", "compat"]
+    }
+  }
+}
+```
+
+Use `--profile compat` when the client needs sandboxed JavaScript by default.
+
 ### Privacy & Security Flags
 
 | Flag | Default | Description |
@@ -206,6 +255,7 @@ curl -X POST http://127.0.0.1:8765/rpc \
 | `--max-bytes <n>` | `8388608` | Maximum response body size in bytes |
 | `--stats` | off | Print security/privacy & RSS memory stats to stderr |
 | `--gui` | off | Prints pure-terminal build notice and continues in terminal mode |
+| `mcp` | — | Run a stdio MCP server (`bareweb mcp [--profile privacy\|compat] [--js\|--no-js]`) |
 | `--help` / `--version` | — | Show help or version |
 
 ---
@@ -217,9 +267,9 @@ Measured on `x86_64-unknown-linux-gnu` with `rustc 1.83.0` (`opt-level = "z"`, `
 | Metric | Value |
 |---|---|
 | External Cargo dependencies | **0** (all 6 crates pure `std` Rust + vendored MIT QuickJS-ng `v0.18.0` core) |
-| Stripped release binary (`target/release/bareweb`) | **2.0 MB** (2,050,512 bytes) |
+| Stripped release binary (`target/release/bareweb`) | **2.0 MB** (2,079,184 bytes) |
 | Headless RSS memory (`privacy`, JS OFF, `tests/fixtures/calculator.html`) | **4,680 KB** (~4.6 MB) |
 | Headless RSS memory (`--profile compat`, JS ON, `tests/fixtures/calculator.html`) | **6,620 KB** (~6.5 MB; QuickJS heap: `299,544` bytes) |
-| Unit tests (`cargo test --workspace`) | **82 passed, 0 failed** (`bareweb-dom`: 19, `bareweb-net`: 20, `bareweb-cli`: 12, `bareweb-layout`: 10, `bareweb-js`: 10, `bareweb-agent`: 11) |
+| Unit tests (`cargo test --workspace`) | **94 passed, 0 failed** (`bareweb-dom`: 19, `bareweb-net`: 20, `bareweb-cli`: 15, `bareweb-layout`: 10, `bareweb-js`: 10, `bareweb-agent`: 20) |
 | Compiler warnings | **0** (Rust + `c/shim.c` `-Wall -Wextra -Werror`) |
 | Linked shared libraries | `libm.so.6`, `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`, `libgcc_s.so.1`, `libc.so.6` |

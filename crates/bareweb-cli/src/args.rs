@@ -59,6 +59,7 @@ pub enum Mode {
     Screenshot { out_path: String, url: String },
     Agent,
     Serve { addr: String, token: Option<String> },
+    Mcp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,16 +219,16 @@ where
                 }
             }
             "--screenshot" => {
-                let path = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--screenshot requires an output path (.png or .ppm)".to_string())?;
+                let path = args.get(i + 1).ok_or_else(|| {
+                    "--screenshot requires an output path (.png or .ppm)".to_string()
+                })?;
                 screenshot_path = Some(path.clone());
                 i += 1;
             }
             "--serve" => {
-                let addr = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--serve requires a bind address (e.g. 127.0.0.1:8765)".to_string())?;
+                let addr = args.get(i + 1).ok_or_else(|| {
+                    "--serve requires a bind address (e.g. 127.0.0.1:8765)".to_string()
+                })?;
                 serve_addr = Some(addr.clone());
                 i += 1;
             }
@@ -389,14 +390,20 @@ where
     opts.block_trackers = block_override.unwrap_or(profile_defaults.block_trackers);
     opts.enable_js = js_override.unwrap_or(profile_defaults.enable_js);
 
+    let mcp_mode = positional.first().map(|s| s.as_str()) == Some("mcp");
+    if mcp_mode {
+        positional.remove(0);
+    }
+
     let mode_count = usize::from(dump_format.is_some())
         + usize::from(screenshot_path.is_some())
         + usize::from(agent_mode)
-        + usize::from(serve_addr.is_some());
+        + usize::from(serve_addr.is_some())
+        + usize::from(mcp_mode);
 
     if mode_count > 1 {
         return Err(
-            "conflicting modes: choose only one of --dump, --screenshot, --agent, or --serve"
+            "conflicting modes: choose only one of --dump, --screenshot, --agent, --serve, or mcp"
                 .to_string(),
         );
     }
@@ -405,7 +412,13 @@ where
         return Err("--token can only be used with --serve <addr>".to_string());
     }
 
-    let mode = if let Some(format) = dump_format {
+    let mode = if mcp_mode {
+        if !positional.is_empty() {
+            return Err("mcp does not accept positional URL arguments".to_string());
+        }
+        opts.headless = true;
+        Mode::Mcp
+    } else if let Some(format) = dump_format {
         if positional.len() != 1 {
             return Err("--dump requires exactly one <url> argument".to_string());
         }
@@ -441,7 +454,7 @@ where
     } else {
         if opts.headless {
             return Err(
-                "--headless requires one of: --dump [format] <url>, --screenshot <path> <url>, --agent, or --serve <addr>"
+                "--headless requires one of: --dump [format] <url>, --screenshot <path> <url>, --agent, --serve <addr>, or mcp"
                     .to_string(),
             );
         }
@@ -457,7 +470,10 @@ where
         }
     };
 
-    Ok(CliConfig { mode, options: opts })
+    Ok(CliConfig {
+        mode,
+        options: opts,
+    })
 }
 
 pub fn usage_text() -> &'static str {
@@ -470,6 +486,7 @@ USAGE:
   bareweb --headless --screenshot <out.png|out.ppm> <url> [OPTIONS]
   bareweb --headless --agent [OPTIONS]
   bareweb --headless --serve <addr> [--token <tok>] [OPTIONS]
+  bareweb mcp [OPTIONS]
 
 MODES:
   <url>                    Interactive terminal browser (single-key TTY or line prompt)
@@ -480,6 +497,8 @@ MODES:
   --agent                  Run JSON-RPC AI-agent loop over stdin/stdout
   --serve <addr>           Run loopback-only HTTP JSON control server for AI agents
   --token <tok>            Require Authorization: Bearer <tok> for --serve
+  mcp                      Run a stdio MCP (Model Context Protocol) server for Cursor/Claude Code/Codex
+                           stdout is reserved for JSON-RPC; diagnostics go to stderr
 
 PROFILE & PRIVACY OPTIONS:
   --profile privacy|compat Runtime profile (default: privacy)
@@ -635,7 +654,8 @@ mod tests {
 
     #[test]
     fn parse_js_flags_and_defaults() {
-        let default_cfg = parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
+        let default_cfg =
+            parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
         assert!(!default_cfg.options.enable_js);
         assert_eq!(default_cfg.options.js_mem_mb, DEFAULT_JS_MEM_MB);
         assert_eq!(default_cfg.options.js_timeout_ms, DEFAULT_JS_TIMEOUT_MS);
@@ -680,31 +700,36 @@ mod tests {
 
     #[test]
     fn parse_profile_privacy_and_compat_with_overrides() {
-        let default_cfg = parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
+        let default_cfg =
+            parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
         assert_eq!(default_cfg.options.profile, RuntimeProfile::Privacy);
         assert!(!default_cfg.options.enable_js);
         assert!(!default_cfg.options.allow_http);
         assert!(default_cfg.options.block_trackers);
 
-        let compat = parse_args([
-            "--profile",
-            "compat",
-            "--headless",
-            "--agent",
-        ])
-        .unwrap();
+        let compat = parse_args(["--profile", "compat", "--headless", "--agent"]).unwrap();
         assert_eq!(compat.options.profile, RuntimeProfile::Compat);
         assert!(compat.options.enable_js);
         assert!(compat.options.allow_http);
         assert!(!compat.options.block_trackers);
 
-        let compat_eq = parse_args(["--profile=compat", "--no-js", "--block", "--https-only", "--headless", "--serve", "127.0.0.1:9"]).unwrap();
+        let compat_eq = parse_args([
+            "--profile=compat",
+            "--no-js",
+            "--block",
+            "--https-only",
+            "--headless",
+            "--serve",
+            "127.0.0.1:9",
+        ])
+        .unwrap();
         assert_eq!(compat_eq.options.profile, RuntimeProfile::Compat);
         assert!(!compat_eq.options.enable_js);
         assert!(compat_eq.options.block_trackers);
         assert!(!compat_eq.options.allow_http);
 
-        let privacy_js = parse_args(["--profile", "privacy", "--js", "file:///tmp/x.html"]).unwrap();
+        let privacy_js =
+            parse_args(["--profile", "privacy", "--js", "file:///tmp/x.html"]).unwrap();
         assert_eq!(privacy_js.options.profile, RuntimeProfile::Privacy);
         assert!(privacy_js.options.enable_js);
         assert!(!privacy_js.options.allow_http);
@@ -713,5 +738,37 @@ mod tests {
         assert!(parse_args(["--profile"]).is_err());
         assert!(usage_text().contains("--profile privacy|compat"));
         assert!(usage_text().contains("--no-js"));
+        assert!(usage_text().contains("bareweb mcp"));
+    }
+
+    #[test]
+    fn parse_mcp_subcommand_with_profile_and_js_overrides() {
+        let cfg = parse_args(["mcp"]).unwrap();
+        assert_eq!(cfg.mode, Mode::Mcp);
+        assert!(cfg.options.headless);
+        assert_eq!(cfg.options.profile, RuntimeProfile::Privacy);
+        assert!(!cfg.options.enable_js);
+
+        let compat = parse_args(["mcp", "--profile", "compat"]).unwrap();
+        assert_eq!(compat.mode, Mode::Mcp);
+        assert_eq!(compat.options.profile, RuntimeProfile::Compat);
+        assert!(compat.options.enable_js);
+
+        let flags_first = parse_args(["--profile=compat", "--no-js", "mcp"]).unwrap();
+        assert_eq!(flags_first.mode, Mode::Mcp);
+        assert_eq!(flags_first.options.profile, RuntimeProfile::Compat);
+        assert!(!flags_first.options.enable_js);
+
+        let privacy_js = parse_args(["mcp", "--js", "--viewport", "800x600"]).unwrap();
+        assert_eq!(privacy_js.mode, Mode::Mcp);
+        assert!(privacy_js.options.enable_js);
+        assert_eq!(
+            (privacy_js.options.viewport_w, privacy_js.options.viewport_h),
+            (800, 600)
+        );
+
+        assert!(parse_args(["mcp", "https://example.com"]).is_err());
+        assert!(parse_args(["mcp", "--agent"]).is_err());
+        assert!(parse_args(["--headless", "mcp", "--dump", "text", "https://x"]).is_err());
     }
 }
