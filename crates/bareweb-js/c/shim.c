@@ -352,6 +352,77 @@ int bw_eval_flag_module(void) {
     return JS_EVAL_TYPE_MODULE;
 }
 
+int bw_eval_flag_module_compile(void) {
+    return JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY;
+}
+
+typedef JSModuleDef *(*bw_module_loader_cb)(JSContext *ctx, const char *module_name, void *opaque);
+typedef char *(*bw_module_normalize_cb)(
+    JSContext *ctx,
+    const char *module_base_name,
+    const char *module_name,
+    void *opaque
+);
+
+void bw_set_module_loader(
+    JSRuntime *rt,
+    bw_module_normalize_cb normalize,
+    bw_module_loader_cb loader,
+    void *opaque
+) {
+    JS_SetModuleLoaderFunc(rt, normalize, loader, opaque);
+}
+
+JSModuleDef *bw_compile_module(JSContext *ctx, const char *input, size_t input_len, const char *filename) {
+    char *buf = (char *)malloc(input_len + 1);
+    if (!buf) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    if (input_len > 0) {
+        memcpy(buf, input, input_len);
+    }
+    buf[input_len] = '\0';
+    JSValue obj = JS_Eval(ctx, buf, input_len, filename, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(buf);
+    if (JS_IsException(obj)) {
+        return NULL;
+    }
+    JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(obj);
+    JS_FreeValue(ctx, obj);
+    return m;
+}
+
+char *bw_js_strdup(JSContext *ctx, const char *str) {
+    if (!str) {
+        return NULL;
+    }
+    size_t len = strlen(str);
+    char *out = (char *)js_malloc(ctx, len + 1);
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, str, len + 1);
+    return out;
+}
+
+bw_jsval bw_throw_reference_error(JSContext *ctx, const char *msg) {
+    return bw_pack(JS_ThrowReferenceError(ctx, "%s", msg));
+}
+
+int bw_is_promise(JSContext *ctx, bw_jsval val) {
+    (void)ctx;
+    return JS_IsPromise(bw_unpack(val)) ? 1 : 0;
+}
+
+int bw_promise_state(JSContext *ctx, bw_jsval val) {
+    return (int)JS_PromiseState(ctx, bw_unpack(val));
+}
+
+bw_jsval bw_promise_result(JSContext *ctx, bw_jsval val) {
+    return bw_pack(JS_PromiseResult(ctx, bw_unpack(val)));
+}
+
 int bw_eval_flag_strict(void) {
     return JS_EVAL_FLAG_STRICT;
 }

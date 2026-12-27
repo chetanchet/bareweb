@@ -324,7 +324,7 @@ impl<'a> Layouter<'a> {
                 continue;
             };
             match &node.kind {
-                NodeKind::Comment(_) | NodeKind::Document => {}
+                NodeKind::Comment(_) | NodeKind::Document | NodeKind::ShadowRoot { .. } => {}
                 NodeKind::Text(t) => {
                     if !t.trim().is_empty() {
                         // Anonymous cells are created from leftover elements, not raw text.

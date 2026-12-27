@@ -68,6 +68,7 @@ fn error_code(err: &AgentError) -> &'static str {
         AgentError::InvalidInput(_) => "invalid_input",
         AgentError::UnsupportedFormat(_) => "unsupported_format",
         AgentError::RefusedBind(_) => "refused_bind",
+        AgentError::HttpRejected { .. } => "http_rejected",
     }
 }
 
@@ -214,6 +215,7 @@ pub fn handle_request(session: &mut BrowserSession, req: &JsonValue) -> JsonValu
                         ("url", JsonValue::string(url_s)),
                         ("title", JsonValue::string(title)),
                         ("status", JsonValue::Number(session.current_status as f64)),
+                        ("ok", JsonValue::Bool(session.current_status < 400)),
                     ]))
                 }
                 Err(e) => Err(e),
@@ -356,7 +358,16 @@ pub fn handle_request(session: &mut BrowserSession, req: &JsonValue) -> JsonValu
 
     match outcome {
         Ok(result) => make_ok(id, result),
-        Err(err) => make_err(id, error_code(&err), err.to_string()),
+        Err(err) => {
+            let mut resp = make_err(id, error_code(&err), err.to_string());
+            if let AgentError::HttpRejected { status, .. } = err {
+                if let Some(JsonValue::Object(entries)) = Some(&mut resp) {
+                    entries.push(("status".to_string(), JsonValue::Number(status as f64)));
+                    entries.push(("http_ok".to_string(), JsonValue::Bool(false)));
+                }
+            }
+            resp
+        }
     }
 }
 

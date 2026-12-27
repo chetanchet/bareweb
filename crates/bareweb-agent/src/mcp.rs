@@ -244,7 +244,22 @@ impl<'a> McpServer<'a> {
                 .get("error")
                 .and_then(|e| e.get_str("message"))
                 .unwrap_or("tool execution failed");
-            tool_error(message)
+            let mut err = tool_error(message);
+            if name == "submit" {
+                if let Some(status) = resp.get_u64("status") {
+                    if let JsonValue::Object(entries) = &mut err {
+                        entries.push((
+                            "structuredContent".to_string(),
+                            JsonValue::object(vec![
+                                ("ok", JsonValue::Bool(false)),
+                                ("status", JsonValue::Number(status as f64)),
+                                ("message", JsonValue::string(message)),
+                            ]),
+                        ));
+                    }
+                }
+            }
+            err
         }
     }
 

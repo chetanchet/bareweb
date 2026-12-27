@@ -4,6 +4,30 @@ use crate::css::{matches_selector_list, parse_selector_list, ComputedStyle};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
 
+/// Shadow root encapsulation mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShadowMode {
+    Open,
+    Closed,
+}
+
+impl ShadowMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(ShadowMode::Open),
+            "closed" => Some(ShadowMode::Closed),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShadowMode::Open => "open",
+            ShadowMode::Closed => "closed",
+        }
+    }
+}
+
 /// Payload stored at each DOM node.
 #[derive(Clone, Debug)]
 pub enum NodeKind {
@@ -15,6 +39,8 @@ pub enum NodeKind {
     },
     Text(String),
     Comment(String),
+    /// Shadow root attached to a host element. Not listed in the host's light-DOM children.
+    ShadowRoot { mode: ShadowMode },
 }
 
 /// Single node in the arena DOM.
@@ -24,12 +50,27 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub kind: NodeKind,
+    /// Shadow root attached to this element, if any.
+    pub shadow_root: Option<NodeId>,
 }
 
 impl Node {
     #[inline]
     pub fn is_element(&self) -> bool {
         matches!(self.kind, NodeKind::Element { .. })
+    }
+
+    #[inline]
+    pub fn is_shadow_root(&self) -> bool {
+        matches!(self.kind, NodeKind::ShadowRoot { .. })
+    }
+
+    #[inline]
+    pub fn shadow_mode(&self) -> Option<ShadowMode> {
+        match self.kind {
+            NodeKind::ShadowRoot { mode } => Some(mode),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -95,6 +136,7 @@ impl Document {
             parent: None,
             children: Vec::new(),
             kind: NodeKind::Document,
+            shadow_root: None,
         };
         Self {
             nodes: vec![root_node],
@@ -110,6 +152,7 @@ impl Document {
             parent,
             children: Vec::new(),
             kind,
+            shadow_root: None,
         });
         if let Some(pid) = parent {
             if let Some(pnode) = self.nodes.get_mut(pid.0) {
@@ -347,6 +390,13 @@ impl Document {
         }
         let mut stack: Vec<(NodeId, NodeId)> = vec![(node, cloned_root)];
         while let Some((src_id, dst_id)) = stack.pop() {
+            if let Some(src_sr) = self.shadow_root(src_id) {
+                if let Some(mode) = self.get(src_sr).and_then(Node::shadow_mode) {
+                    if let Some(dst_sr) = self.attach_shadow(dst_id, mode) {
+                        stack.push((src_sr, dst_sr));
+                    }
+                }
+            }
             let children: Vec<NodeId> = self.children(src_id).to_vec();
             for src_child in children {
                 let Some(child_kind) = self.get(src_child).map(|n| n.kind.clone()) else {
@@ -434,7 +484,10 @@ impl Document {
         let Some(pnode) = self.get(parent) else {
             return false;
         };
-        if !matches!(pnode.kind, NodeKind::Document | NodeKind::Element { .. }) {
+        if !matches!(
+            pnode.kind,
+            NodeKind::Document | NodeKind::Element { .. } | NodeKind::ShadowRoot { .. }
+        ) {
             return false;
         }
         if self.get(child).is_none() {
@@ -558,6 +611,11 @@ impl Document {
                 out.push_str(c);
                 out.push_str("-->");
             }
+            NodeKind::ShadowRoot { .. } => {
+                for &child in &node.children {
+                    self.serialize_node(child, false, out);
+                }
+            }
             NodeKind::Element { tag, attrs, .. } => {
                 out.push('<');
                 out.push_str(tag);
@@ -588,7 +646,10 @@ impl Document {
         let Some(kind) = self.get(node).map(|n| &n.kind) else {
             return;
         };
-        if !matches!(kind, NodeKind::Document | NodeKind::Element { .. }) {
+        if !matches!(
+            kind,
+            NodeKind::Document | NodeKind::Element { .. } | NodeKind::ShadowRoot { .. }
+        ) {
             return;
         }
         self.clear_children(node);
@@ -610,6 +671,7 @@ impl Document {
                 stack.push((src_child, dst_child));
             }
         }
+        self.upgrade_declarative_shadow_roots();
     }
 
     /// Returns the trimmed, whitespace-collapsed text of the first `<title>` element.
@@ -673,6 +735,11 @@ impl Document {
                         stack.push(child);
                     }
                 }
+                NodeKind::ShadowRoot { .. } => {
+                    for &child in node.children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
                 NodeKind::Comment(_) => {}
             }
         }
@@ -698,6 +765,198 @@ impl Document {
             }
         }
         results
+    }
+
+    /// Like [`find_all`], but also walks open shadow trees (composed / agent view).
+    pub fn find_all_composed<F>(&self, predicate: F) -> Vec<NodeId>
+    where
+        F: Fn(&Node) -> bool,
+    {
+        let mut results = Vec::new();
+        let mut stack: Vec<NodeId> = vec![self.root];
+        while let Some(cur) = stack.pop() {
+            let Some(node) = self.get(cur) else {
+                continue;
+            };
+            if predicate(node) {
+                results.push(cur);
+            }
+            if let Some(sr) = node.shadow_root {
+                if self
+                    .get(sr)
+                    .and_then(Node::shadow_mode)
+                    == Some(ShadowMode::Open)
+                {
+                    stack.push(sr);
+                }
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        results
+    }
+
+    /// Convenience helper returning composed-tree element nodes with the given tag name.
+    pub fn find_all_by_tag_composed(&self, tag: &str) -> Vec<NodeId> {
+        let target = tag.to_ascii_lowercase();
+        self.find_all_composed(|n| n.tag() == Some(target.as_str()))
+    }
+
+    /// Children used for layout and agent extraction: open shadow tree if present, otherwise light DOM.
+    pub fn composed_children(&self, id: NodeId) -> Vec<NodeId> {
+        if let Some(sr) = self.open_shadow_root(id) {
+            return self.children(sr).to_vec();
+        }
+        self.children(id).to_vec()
+    }
+
+    /// Returns the shadow root attached to `host`, regardless of mode.
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.get(host).and_then(|n| n.shadow_root)
+    }
+
+    /// Returns the shadow root only when it was attached with `mode: "open"`.
+    pub fn open_shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        let sr = self.shadow_root(host)?;
+        match self.get(sr).and_then(Node::shadow_mode) {
+            Some(ShadowMode::Open) => Some(sr),
+            _ => None,
+        }
+    }
+
+    /// Attaches a shadow root to `host`. Returns `None` if the host is invalid or already has a shadow root.
+    pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowMode) -> Option<NodeId> {
+        let Some(node) = self.get(host) else {
+            return None;
+        };
+        if !node.is_element() || node.shadow_root.is_some() {
+            return None;
+        }
+        let sr = self.add_node(None, NodeKind::ShadowRoot { mode });
+        if let Some(sr_node) = self.nodes.get_mut(sr.0) {
+            sr_node.parent = Some(host);
+        }
+        if let Some(host_node) = self.nodes.get_mut(host.0) {
+            host_node.shadow_root = Some(sr);
+        }
+        Some(sr)
+    }
+
+    /// Returns true if `id` is inside a shadow tree (including the shadow root itself).
+    pub fn in_shadow_tree(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            if self.get(nid).map(Node::is_shadow_root).unwrap_or(false) {
+                return true;
+            }
+            cur = self.parent(nid);
+        }
+        false
+    }
+
+    /// `getElementById` scoped to a document or shadow root (does not pierce nested shadows).
+    pub fn get_element_by_id_within(&self, root: NodeId, target: &str) -> Option<NodeId> {
+        if target.is_empty() {
+            return None;
+        }
+        let search_root = if root == self.root {
+            self.root
+        } else {
+            root
+        };
+        let mut stack: Vec<NodeId> = self.children(search_root).iter().rev().copied().collect();
+        if search_root != self.root {
+            if let Some(node) = self.get(search_root) {
+                if node.is_element() && node.attr("id") == Some(target) {
+                    return Some(search_root);
+                }
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            let Some(node) = self.get(cur) else {
+                continue;
+            };
+            if node.is_element() && node.attr("id") == Some(target) {
+                return Some(cur);
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Query selector that pierces open shadow roots. Used by agent click/fill/submit selectors.
+    pub fn query_selector_all_composed(&self, selector: &str) -> Vec<NodeId> {
+        let parsed = parse_selector_list(selector);
+        if parsed.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        let mut stack: Vec<NodeId> = vec![self.root];
+        while let Some(cur) = stack.pop() {
+            let Some(node) = self.get(cur) else {
+                continue;
+            };
+            if node.is_element() && matches_selector_list(self, cur, &parsed) {
+                results.push(cur);
+            }
+            if let Some(sr) = self.open_shadow_root(cur) {
+                stack.push(sr);
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        results
+    }
+
+    /// Converts `<template shadowrootmode="open|closed">` into attached shadow roots.
+    pub fn upgrade_declarative_shadow_roots(&mut self) {
+        loop {
+            let templates: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .filter(|n| n.tag() == Some("template") && n.attr("shadowrootmode").is_some())
+                .map(|n| n.id)
+                .collect();
+            if templates.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for tid in templates {
+                let Some(mode_raw) = self.attr(tid, "shadowrootmode").map(str::to_string) else {
+                    continue;
+                };
+                let Some(mode) = ShadowMode::parse(&mode_raw) else {
+                    continue;
+                };
+                let Some(host) = self.parent(tid) else {
+                    continue;
+                };
+                if !self.get(host).map(Node::is_element).unwrap_or(false) {
+                    continue;
+                }
+                if self.shadow_root(host).is_some() {
+                    self.remove_node(tid);
+                    progressed = true;
+                    continue;
+                }
+                let Some(sr) = self.attach_shadow(host, mode) else {
+                    continue;
+                };
+                let kids: Vec<NodeId> = self.children(tid).to_vec();
+                for child in kids {
+                    self.append_child(sr, child);
+                }
+                self.remove_node(tid);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 
     /// Convenience helper returning all element nodes with the given tag name (case-insensitive).
@@ -922,5 +1181,37 @@ mod tests {
         let frag = crate::html::parse_html_fragment("<span>x</span><span>y</span>");
         assert_eq!(frag.element_children(frag.root).len(), 2);
         assert!(frag.document_element().is_none());
+    }
+
+    #[test]
+    fn attach_shadow_open_and_closed() {
+        let mut doc = parse_html(r#"<div id="host"></div>"#);
+        let host = doc.query_selector("#host").unwrap();
+        let open = doc.attach_shadow(host, crate::dom::ShadowMode::Open).unwrap();
+        assert_eq!(doc.open_shadow_root(host), Some(open));
+        assert!(doc.attach_shadow(host, crate::dom::ShadowMode::Open).is_none());
+
+        let mut closed_doc = parse_html(r#"<div id="host"></div>"#);
+        let host2 = closed_doc.query_selector("#host").unwrap();
+        let closed = closed_doc
+            .attach_shadow(host2, crate::dom::ShadowMode::Closed)
+            .unwrap();
+        assert_eq!(closed_doc.shadow_root(host2), Some(closed));
+        assert_eq!(closed_doc.open_shadow_root(host2), None);
+    }
+
+    #[test]
+    fn declarative_shadow_root_is_upgraded() {
+        let doc = parse_html(
+            r#"<div id="host"><template shadowrootmode="open"><form id="f"><input name="q"></form></template><p>light</p></div>"#,
+        );
+        let host = doc.query_selector("#host").unwrap();
+        let sr = doc.open_shadow_root(host).expect("open shadow root");
+        assert!(doc.query_selector("#f").is_none(), "light DOM query must not pierce shadow");
+        assert!(doc.query_selector_all_composed("#f").iter().any(|&id| doc.attr(id, "id") == Some("f")));
+        let form = doc.get_element_by_id_within(sr, "f").expect("shadow form");
+        assert_eq!(doc.tag(form), Some("form"));
+        assert!(doc.find_all_by_tag_composed("input").len() >= 1);
+        assert_eq!(doc.children(host).len(), 1, "template is consumed; light <p> remains");
     }
 }

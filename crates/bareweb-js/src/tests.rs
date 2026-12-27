@@ -146,20 +146,20 @@ fn calculator_html_simulation_and_timer_clear() {
     let btn_eq = find_button(&doc, "=");
     let btn_c = find_button(&doc, "C");
 
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_7);
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_plus);
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_5);
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_7).unwrap();
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_plus).unwrap();
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_5).unwrap();
     assert_eq!(doc.attr(display_id, "value"), Some("7+5"));
 
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_eq);
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_eq).unwrap();
     assert_eq!(doc.attr(display_id, "value"), Some("12"));
 
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_c);
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_c).unwrap();
     assert_eq!(doc.attr(display_id, "value"), Some(""));
 
     // Invalid expression -> "Error" -> clears after 1500ms timer
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_plus);
-    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_eq);
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_plus).unwrap();
+    rt.dispatch_click(&mut doc, &mut client, "file:///calculator.html", btn_eq).unwrap();
     assert_eq!(doc.attr(display_id, "value"), Some("Error"));
     assert!(rt.has_pending_timers());
 
@@ -207,15 +207,15 @@ fn event_listener_bubbling_and_prevent_default() {
     .expect("setup listeners");
 
     let inner = doc.query_selector("#inner").unwrap();
-    let prevented = rt.dispatch_click(&mut doc, &mut client, "https://example.com/", inner);
+    let prevented = rt.dispatch_click(&mut doc, &mut client, "https://example.com/", inner).unwrap();
     assert!(prevented, "click should report preventDefault()");
 
     let inp = doc.query_selector("#name").unwrap();
     doc.set_attr(inp, "value", "alice");
-    rt.dispatch_input(&mut doc, &mut client, "https://example.com/", inp);
+    rt.dispatch_input(&mut doc, &mut client, "https://example.com/", inp).unwrap();
 
     let form = doc.query_selector("#f").unwrap();
-    let submit_prevented = rt.dispatch_submit(&mut doc, &mut client, "https://example.com/", form);
+    let submit_prevented = rt.dispatch_submit(&mut doc, &mut client, "https://example.com/", form).unwrap();
     assert!(submit_prevented, "submit should report preventDefault()");
 
     let log = rt
@@ -493,4 +493,61 @@ fn precompiled_bootstrap_supports_dom_and_reset() {
         )
         .expect("eval after reset");
     assert_eq!(second, "two");
+}
+
+#[test]
+fn inline_module_script_wires_click_handler() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html(
+        r##"<html><body>
+            <button id="inc" type="button">Go</button>
+            <span id="count">0</span>
+            <script type="module">
+              document.querySelector("#inc").addEventListener("click", () => {
+                const el = document.querySelector("#count");
+                el.textContent = String(Number(el.textContent) + 1);
+              });
+            </script>
+        </body></html>"##,
+    );
+    let mut client = make_client(false);
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.com/");
+    assert_eq!(stats.scripts_failed, 0, "module failed: {:?}", stats.last_error);
+    assert!(stats.scripts_run >= 1);
+    let btn = doc.query_selector("#inc").unwrap();
+    rt.dispatch_click(&mut doc, &mut client, "https://example.com/", btn)
+        .unwrap();
+    let count = doc.query_selector("#count").unwrap();
+    assert_eq!(doc.text_content(count), "1");
+}
+
+#[test]
+fn attach_shadow_open_exposes_shadow_root_queries() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html(r#"<html><body><div id="host"></div></body></html>"#);
+    let mut client = make_client(false);
+    let out = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/",
+            r##"
+            const host = document.getElementById("host");
+            const root = host.attachShadow({ mode: "open" });
+            root.innerHTML = '<form id="sf"><input name="q"></form>';
+            JSON.stringify({
+              mode: root.mode,
+              hostIsHost: root.host === host,
+              openRoot: host.shadowRoot === root,
+              form: !!root.querySelector("#sf"),
+              byId: !!root.getElementById("sf"),
+              lightQuery: document.querySelector("#sf") === null
+            });
+            "##,
+        )
+        .expect("shadow eval");
+    assert!(out.contains(r#""mode":"open""#), "got {out}");
+    assert!(out.contains(r#""openRoot":true"#), "got {out}");
+    assert!(out.contains(r#""form":true"#), "got {out}");
+    assert!(out.contains(r#""lightQuery":true"#), "got {out}");
 }

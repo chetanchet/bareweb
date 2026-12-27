@@ -1276,7 +1276,10 @@ pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
             *computed = style.clone();
         }
 
-        let children: Vec<NodeId> = doc.children(node_id).to_vec();
+        let mut children: Vec<NodeId> = doc.children(node_id).to_vec();
+        if let Some(sr) = doc.open_shadow_root(node_id) {
+            children.extend(doc.children(sr).iter().copied());
+        }
         for child in children.into_iter().rev() {
             stack.push((child, style.clone()));
         }
