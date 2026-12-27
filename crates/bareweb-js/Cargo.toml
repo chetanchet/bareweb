@@ -8,3 +8,6 @@ build = "build.rs"
 [dependencies]
 bareweb-dom = { path = "../bareweb-dom" }
 bareweb-net = { path = "../bareweb-net" }
+
+[features]
+visual = []

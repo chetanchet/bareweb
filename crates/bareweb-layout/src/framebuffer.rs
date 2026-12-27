@@ -215,6 +215,45 @@ impl Framebuffer {
         bold: bool,
         underline: bool,
     ) {
+        self.draw_text_ex(
+            x,
+            y,
+            text,
+            color,
+            crate::metrics::FontSpec::bitmap(scale, bold),
+            underline,
+        );
+    }
+
+    /// Draw text using the active font backend (bitmap, or FreeType with `--features visual`).
+    pub fn draw_text_ex(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: Color,
+        spec: crate::metrics::FontSpec,
+        underline: bool,
+    ) {
+        #[cfg(feature = "visual")]
+        {
+            if crate::visual::draw_text(self, x, y, text, color, spec, underline) {
+                return;
+            }
+        }
+        self.draw_bitmap_text(x, y, text, color, spec.scale, spec.bold, underline);
+    }
+
+    fn draw_bitmap_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: Color,
+        scale: u32,
+        bold: bool,
+        underline: bool,
+    ) {
         if color.a == 0 || text.is_empty() {
             return;
         }

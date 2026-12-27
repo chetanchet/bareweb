@@ -13,7 +13,7 @@ Six compact workspace crates, each pure Rust `std` with zero external Cargo depe
 | Crate | Purpose | External Deps |
 |---|---|---|
 | `bareweb-dom` | Arena-based DOM (with mutation/fragment helpers), HTML5-style recovery parser, CSS parser/cascade, selector engine, snapshot/Markdown/agent extractor, form submission builder | None (`std` only) |
-| `bareweb-layout` | CPU-only block/inline layout engine, built-in bitmap font, RGBA8 software framebuffer, hit-testing, chrome bar, pure-Rust PNG & PPM encoders | None (`std` only) |
+| `bareweb-layout` | CPU-only block/inline/flex layout engine, built-in bitmap font, RGBA8 software framebuffer, hit-testing, chrome bar, pure-Rust PNG & PPM encoders; optional `--features visual` FreeType/Fontconfig fonts and libpng/libjpeg image decoding | None (`std` only; visual feature links system fonts/image libs) |
 | `bareweb-js` | Opt-in sandboxed **QuickJS-ng `v0.18.0`** engine (vendored core only; NO `quickjs-libc`/`os`/`std`) with live DOM/Web API bridge, timers, in-memory storage, and `bareweb-net`-routed `fetch()` | None (`std` only; vendored MIT C core) |
 | `bareweb-net` | Privacy-first HTTP/1.1 + HTTPS client (strict TLS cert/SNI/hostname verification), gzip/deflate/brotli decoding, charset detection, built-in tracker/ad blocklist, tracking query parameter stripper, in-memory cookie jar, `file://` & `data:` support | None (`std` only; system `libssl`/`libcrypto`/`libz`/`libbrotlidec`) |
 | `bareweb-agent` | RFC 8259 JSON parser/serializer, stateful `BrowserSession` (history, navigation, click/fill/submit, CSS fetching, screenshots, opt-in JS), JSON-RPC stdio loop, loopback-only HTTP control API, MCP stdio server | None (`std` only) |
@@ -54,6 +54,17 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
 cargo test --workspace
 ```
+
+The default release build stays **zero crates.io dependencies**, uses the built-in 8x16 bitmap font, and paints `[img: alt]` placeholders. CSS Flexbox layout is included in both builds.
+
+Opt-in visual rendering (real system fonts + PNG/JPEG screenshots) needs FreeType, Fontconfig, libpng, and libjpeg development packages (`libfreetype-dev`, `libfontconfig1-dev`, `libpng-dev`, `libjpeg-dev`) and a system font such as DejaVu:
+
+```bash
+cargo build --release --features visual
+cargo test --workspace --features visual
+```
+
+`--features visual` still uses **zero crates.io crates**; it links those system libraries only when the feature is enabled. If no usable system font is found, layout and painting fall back to the bitmap font. Image fetch/decode failures fall back to `[img: alt]`.
 
 Binary output: `target/release/bareweb` (built with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 
@@ -100,7 +111,7 @@ bareweb --profile compat --headless --dump text https://example.org
 
 ### Headless screenshot (PNG or PPM)
 
-Renders using the CPU-only software framebuffer and built-in bitmap font, including a minimal chrome bar showing URL, TLS status, and blocked tracker count:
+Renders using the CPU-only software framebuffer, including a minimal chrome bar showing URL, TLS status, and blocked tracker count. The default binary uses the built-in bitmap font and `[img: alt]` placeholders. A `--features visual` binary rasterizes system TrueType/OpenType fonts (honoring `font-size`, `font-weight`, and generic `font-family`) and decodes `<img>` PNG/JPEG resources (`data:`, `file://`, and HTTP(S) under the active privacy policy, tracker blocking, and `--max-bytes`):
 
 ```bash
 bareweb --headless --screenshot out.png file:///path/to/page.html
@@ -267,9 +278,11 @@ Measured on `x86_64-unknown-linux-gnu` with `rustc 1.83.0` (`opt-level = "z"`, `
 | Metric | Value |
 |---|---|
 | External Cargo dependencies | **0** (all 6 crates pure `std` Rust + vendored MIT QuickJS-ng `v0.18.0` core) |
-| Stripped release binary (`target/release/bareweb`) | **2.0 MB** (2,079,184 bytes) |
+| Stripped release binary (`cargo build --release`) | **2.0 MB** (2,103,760 bytes); default build does not link FreeType/Fontconfig/libpng/libjpeg |
+| Stripped visual release binary (`cargo build --release --features visual`) | **2.0 MB** (2,116,048 bytes); additionally links `libfreetype`, `libfontconfig`, `libpng16`, `libjpeg` |
 | Headless RSS memory (`privacy`, JS OFF, `tests/fixtures/calculator.html`) | **4,680 KB** (~4.6 MB) |
 | Headless RSS memory (`--profile compat`, JS ON, `tests/fixtures/calculator.html`) | **6,620 KB** (~6.5 MB; QuickJS heap: `299,544` bytes) |
-| Unit tests (`cargo test --workspace`) | **94 passed, 0 failed** (`bareweb-dom`: 19, `bareweb-net`: 20, `bareweb-cli`: 15, `bareweb-layout`: 10, `bareweb-js`: 10, `bareweb-agent`: 20) |
-| Compiler warnings | **0** (Rust + `c/shim.c` `-Wall -Wextra -Werror`) |
-| Linked shared libraries | `libm.so.6`, `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`, `libgcc_s.so.1`, `libc.so.6` |
+| Unit tests (`cargo test --workspace`) | **100 passed, 0 failed** (`bareweb-dom`: 20, `bareweb-net`: 20, `bareweb-cli`: 15, `bareweb-layout`: 15, `bareweb-js`: 10, `bareweb-agent`: 20) |
+| Unit tests (`cargo test --workspace --features visual`) | **103 passed, 0 failed** (default suite plus visual font and PNG/JPEG blit coverage) |
+| Compiler warnings | **0** (Rust + `c/shim.c` / visual `c/visual.c` `-Wall -Wextra -Werror`) |
+| Linked shared libraries (default) | `libm.so.6`, `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`, `libgcc_s.so.1`, `libc.so.6` |

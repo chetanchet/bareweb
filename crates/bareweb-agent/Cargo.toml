@@ -9,3 +9,6 @@ bareweb-net = { path = "../bareweb-net" }
 bareweb-dom = { path = "../bareweb-dom" }
 bareweb-layout = { path = "../bareweb-layout" }
 bareweb-js = { path = "../bareweb-js" }
+
+[features]
+visual = ["bareweb-layout/visual"]

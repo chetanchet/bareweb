@@ -649,3 +649,42 @@ fn js_eval_console_prevent_default_and_tracker_fetch() {
     assert!(st.get_u64("js_fetch_blocked").unwrap() >= 1);
     assert!(st.get_u64("js_memory_used_bytes").unwrap() > 0);
 }
+
+#[cfg(feature = "visual")]
+#[test]
+fn visual_session_fetches_and_renders_local_png() {
+    let png_path = unique_tmp_path("dot.png");
+    let html_path = unique_tmp_path("img.html");
+    let mut fb = bareweb_layout::Framebuffer::new(6, 4);
+    fb.clear(bareweb_dom::Color { r: 220, g: 20, b: 20, a: 255 });
+    fs::write(&png_path, fb.to_png()).unwrap();
+    let html = format!(
+        "<html><body><img src=\"{}\" alt=\"dot\" width=\"12\" height=\"8\"></body></html>",
+        std::path::Path::new(&png_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    fs::write(&html_path, html).unwrap();
+
+    let mut session = BrowserSession::with_defaults();
+    session
+        .navigate(&format!("file://{}", html_path))
+        .unwrap();
+    let layout = session.layout.as_ref().unwrap();
+    assert!(layout.commands.iter().any(|c| matches!(
+        c,
+        bareweb_layout::RenderCommand::BlitImage { w, h, .. } if *w == 12 && *h == 8
+    )));
+    let bytes = session.render_screenshot_bytes("png", false).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let fb = bareweb_layout::render_layout(
+        layout,
+        0,
+        bareweb_dom::Color { r: 255, g: 255, b: 255, a: 255 },
+    );
+    assert!(fb.pixels.chunks_exact(4).any(|p| p[0] > 180 && p[1] < 60 && p[2] < 60));
+
+    let _ = fs::remove_file(&png_path);
+    let _ = fs::remove_file(&html_path);
+}

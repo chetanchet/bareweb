@@ -9,7 +9,11 @@ use bareweb_dom::{
     resolve_url, set_input_value, Document, NodeId, NodeKind, PageSnapshot,
 };
 use bareweb_js::{JsConfig, JsError, JsRuntime, JsStats};
-use bareweb_layout::{draw_chrome_bar, layout_document, render_layout, LayoutResult};
+use bareweb_layout::{draw_chrome_bar, render_layout, LayoutResult};
+#[cfg(not(feature = "visual"))]
+use bareweb_layout::layout_document;
+#[cfg(feature = "visual")]
+use bareweb_layout::{decode_image_bytes, layout_document_with_images, ImageStore};
 use bareweb_net::{
     decode_text, encode_form, HttpClient, NetError, PrivacyPolicy, Response, RuntimeProfile,
 };
@@ -547,8 +551,9 @@ impl BrowserSession {
             )));
         }
         self.viewport = (width, height);
-        if let Some(doc) = self.doc.as_ref() {
-            self.layout = Some(layout_document(doc, width, height));
+        if let Some(doc) = self.doc.clone() {
+            let base = self.effective_base_url();
+            self.layout = Some(self.layout_with_images(&doc, width, height, &base));
         }
         Ok(())
     }
@@ -954,7 +959,7 @@ impl BrowserSession {
             .map(|b| resolve_url(&entry.url, &b))
             .unwrap_or_else(|| entry.url.clone());
         let snapshot = build_snapshot(&doc, &effective_base);
-        let layout = layout_document(&doc, self.viewport.0, self.viewport.1);
+        let layout = self.layout_with_images(&doc, self.viewport.0, self.viewport.1, &effective_base);
 
         self.current_url = entry.url.clone();
         self.current_status = entry.status;
@@ -965,6 +970,60 @@ impl BrowserSession {
         self.doc = Some(doc);
         self.snapshot = Some(snapshot);
         self.layout = Some(layout);
+    }
+
+    fn layout_with_images(
+        &mut self,
+        doc: &Document,
+        width: u32,
+        height: u32,
+        base_url: &str,
+    ) -> LayoutResult {
+        #[cfg(feature = "visual")]
+        {
+            let images = self.load_document_images(doc, base_url);
+            layout_document_with_images(doc, width, height, &images)
+        }
+        #[cfg(not(feature = "visual"))]
+        {
+            let _ = base_url;
+            layout_document(doc, width, height)
+        }
+    }
+
+    #[cfg(feature = "visual")]
+    fn load_document_images(&mut self, doc: &Document, base_url: &str) -> ImageStore {
+        const MAX_IMAGES: usize = 32;
+        let mut store = ImageStore::new();
+        for (loaded, img_id) in doc.find_all_by_tag("img").into_iter().enumerate() {
+            if loaded >= MAX_IMAGES {
+                break;
+            }
+            let Some(src) = doc.attr(img_id, "src") else {
+                continue;
+            };
+            let src = src.trim();
+            if src.is_empty() {
+                continue;
+            }
+            let resolved = resolve_url(&base_url, src);
+            match self.client.fetch_subresource(&resolved, Some(&base_url)) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if let Some(decoded) = decode_image_bytes(&resp.body) {
+                        store.insert(
+                            img_id,
+                            bareweb_layout::DecodedImage {
+                                width: decoded.width,
+                                height: decoded.height,
+                                rgba: decoded.rgba,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        store
     }
 
     fn fetch_external_stylesheets(&mut self, doc: &Document, base_url: &str) -> (Vec<String>, usize) {
@@ -1006,15 +1065,23 @@ impl BrowserSession {
 
     fn refresh_view(&mut self) {
         let base_url = self.effective_base_url();
-        let css_refs: Vec<&str> = self
+        let sheets: Vec<String> = self
             .history_idx
             .and_then(|idx| self.history.get(idx))
-            .map(|entry| entry.stylesheets.iter().map(|s| s.as_str()).collect())
+            .map(|entry| entry.stylesheets.clone())
             .unwrap_or_default();
+        let css_refs: Vec<&str> = sheets.iter().map(|s| s.as_str()).collect();
         if let Some(doc) = self.doc.as_mut() {
             apply_styles(doc, &css_refs);
             self.snapshot = Some(build_snapshot(doc, &base_url));
-            self.layout = Some(layout_document(doc, self.viewport.0, self.viewport.1));
+        }
+        if let Some(doc) = self.doc.clone() {
+            self.layout = Some(self.layout_with_images(
+                &doc,
+                self.viewport.0,
+                self.viewport.1,
+                &base_url,
+            ));
         }
     }
 

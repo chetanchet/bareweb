@@ -37,6 +37,7 @@ pub enum Display {
     Inline,
     None,
     Flex,
+    InlineFlex,
     ListItem,
 }
 
@@ -60,12 +61,121 @@ impl Default for TextAlign {
     }
 }
 
+/// Generic CSS font family used by layout and (with `--features visual`) system fonts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FontFamily {
+    SansSerif,
+    Serif,
+    Monospace,
+}
+
+impl Default for FontFamily {
+    fn default() -> Self {
+        Self::SansSerif
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+impl Default for FlexDirection {
+    fn default() -> Self {
+        Self::Row
+    }
+}
+
+impl FlexDirection {
+    pub fn is_row(self) -> bool {
+        matches!(self, Self::Row | Self::RowReverse)
+    }
+
+    pub fn is_reverse(self) -> bool {
+        matches!(self, Self::RowReverse | Self::ColumnReverse)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlexWrap {
+    Nowrap,
+    Wrap,
+}
+
+impl Default for FlexWrap {
+    fn default() -> Self {
+        Self::Nowrap
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+impl Default for JustifyContent {
+    fn default() -> Self {
+        Self::FlexStart
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+}
+
+impl Default for AlignItems {
+    fn default() -> Self {
+        Self::Stretch
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AlignSelf {
+    Auto,
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+}
+
+impl Default for AlignSelf {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Used value of `flex-basis`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum FlexBasis {
+    Auto,
+    Length(f32),
+}
+
+impl Default for FlexBasis {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     pub display: Display,
     pub color: Color,
     pub background: Option<Color>,
     pub font_size: f32,
+    pub font_family: FontFamily,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -80,6 +190,16 @@ pub struct ComputedStyle {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub text_align: TextAlign,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub align_self: AlignSelf,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: FlexBasis,
+    pub row_gap: f32,
+    pub column_gap: f32,
 }
 
 impl Default for ComputedStyle {
@@ -89,6 +209,7 @@ impl Default for ComputedStyle {
             color: Color::BLACK,
             background: None,
             font_size: 16.0,
+            font_family: FontFamily::SansSerif,
             bold: false,
             italic: false,
             underline: false,
@@ -103,6 +224,16 @@ impl Default for ComputedStyle {
             width: None,
             height: None,
             text_align: TextAlign::Left,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Nowrap,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignSelf::Auto,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: FlexBasis::Auto,
+            row_gap: 0.0,
+            column_gap: 0.0,
         }
     }
 }
@@ -800,6 +931,7 @@ struct WinnerMap {
     color: Option<(Priority, String)>,
     background: Option<(Priority, String)>,
     font_size: Option<(Priority, String)>,
+    font_family: Option<(Priority, String)>,
     font_weight: Option<(Priority, String)>,
     font_style: Option<(Priority, String)>,
     text_decoration: Option<(Priority, String)>,
@@ -814,6 +946,18 @@ struct WinnerMap {
     padding_left: Option<(Priority, String)>,
     width: Option<(Priority, String)>,
     height: Option<(Priority, String)>,
+    flex_direction: Option<(Priority, String)>,
+    flex_wrap: Option<(Priority, String)>,
+    justify_content: Option<(Priority, String)>,
+    align_items: Option<(Priority, String)>,
+    align_self: Option<(Priority, String)>,
+    flex_grow: Option<(Priority, String)>,
+    flex_shrink: Option<(Priority, String)>,
+    flex_basis: Option<(Priority, String)>,
+    flex: Option<(Priority, String)>,
+    gap: Option<(Priority, String)>,
+    row_gap: Option<(Priority, String)>,
+    column_gap: Option<(Priority, String)>,
 }
 
 impl WinnerMap {
@@ -834,6 +978,7 @@ impl WinnerMap {
             "color" => Self::set(&mut self.color, prio, v),
             "background-color" | "background" => Self::set(&mut self.background, prio, v),
             "font-size" => Self::set(&mut self.font_size, prio, v),
+            "font-family" => Self::set(&mut self.font_family, prio, v),
             "font-weight" => Self::set(&mut self.font_weight, prio, v),
             "font-style" => Self::set(&mut self.font_style, prio, v),
             "text-decoration" | "text-decoration-line" => {
@@ -880,6 +1025,32 @@ impl WinnerMap {
             "padding-left" => Self::set(&mut self.padding_left, prio, v),
             "width" => Self::set(&mut self.width, prio, v),
             "height" => Self::set(&mut self.height, prio, v),
+            "flex-direction" => Self::set(&mut self.flex_direction, prio, v),
+            "flex-wrap" => Self::set(&mut self.flex_wrap, prio, v),
+            "justify-content" => Self::set(&mut self.justify_content, prio, v),
+            "align-items" => Self::set(&mut self.align_items, prio, v),
+            "align-self" => Self::set(&mut self.align_self, prio, v),
+            "flex-grow" => Self::set(&mut self.flex_grow, prio, v),
+            "flex-shrink" => Self::set(&mut self.flex_shrink, prio, v),
+            "flex-basis" => Self::set(&mut self.flex_basis, prio, v),
+            "flex" => Self::set(&mut self.flex, prio, v),
+            "gap" => Self::set(&mut self.gap, prio, v),
+            "row-gap" => Self::set(&mut self.row_gap, prio, v),
+            "column-gap" => Self::set(&mut self.column_gap, prio, v),
+            "flex-flow" => {
+                for token in v.split_ascii_whitespace() {
+                    let t = token.to_ascii_lowercase();
+                    match t.as_str() {
+                        "row" | "row-reverse" | "column" | "column-reverse" => {
+                            Self::set(&mut self.flex_direction, prio, token);
+                        }
+                        "nowrap" | "wrap" | "wrap-reverse" => {
+                            Self::set(&mut self.flex_wrap, prio, token);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -999,6 +1170,7 @@ fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> Com
         color: parent.color,
         background: None,
         font_size: parent.font_size,
+        font_family: parent.font_family,
         bold: parent.bold,
         italic: parent.italic,
         underline: parent.underline,
@@ -1090,6 +1262,7 @@ fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> Com
         }
         "pre" => {
             s.display = Display::Block;
+            s.font_family = FontFamily::Monospace;
             s.margin_top = 10.0;
             s.margin_bottom = 10.0;
             s.padding_top = 6.0;
@@ -1155,7 +1328,8 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
     if let Some((_, val)) = &w.display {
         match val.trim().to_ascii_lowercase().as_str() {
             "block" | "flow-root" | "table" | "grid" => style.display = Display::Block,
-            "inline" | "inline-block" | "inline-flex" => style.display = Display::Inline,
+            "inline" | "inline-block" => style.display = Display::Inline,
+            "inline-flex" => style.display = Display::InlineFlex,
             "none" => style.display = Display::None,
             "flex" => style.display = Display::Flex,
             "list-item" => style.display = Display::ListItem,
@@ -1173,6 +1347,11 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             style.background = None;
         } else if let Some(c) = parse_background_color(val) {
             style.background = Some(c);
+        }
+    }
+    if let Some((_, val)) = &w.font_family {
+        if let Some(fam) = parse_font_family(val) {
+            style.font_family = fam;
         }
     }
     if let Some((_, val)) = &w.font_weight {
@@ -1262,6 +1441,218 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         } else if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
             style.height = Some(px);
         }
+    }
+
+    if let Some((_, v)) = &w.flex_direction {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "row" => style.flex_direction = FlexDirection::Row,
+            "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
+            "column" => style.flex_direction = FlexDirection::Column,
+            "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.flex_wrap {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "nowrap" => style.flex_wrap = FlexWrap::Nowrap,
+            "wrap" | "wrap-reverse" => style.flex_wrap = FlexWrap::Wrap,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.justify_content {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "flex-start" | "start" | "left" => style.justify_content = JustifyContent::FlexStart,
+            "flex-end" | "end" | "right" => style.justify_content = JustifyContent::FlexEnd,
+            "center" => style.justify_content = JustifyContent::Center,
+            "space-between" => style.justify_content = JustifyContent::SpaceBetween,
+            "space-around" => style.justify_content = JustifyContent::SpaceAround,
+            "space-evenly" => style.justify_content = JustifyContent::SpaceEvenly,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.align_items {
+        if let Some(a) = parse_align_items(v) {
+            style.align_items = a;
+        }
+    }
+    if let Some((_, v)) = &w.align_self {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "auto" => style.align_self = AlignSelf::Auto,
+            "stretch" => style.align_self = AlignSelf::Stretch,
+            "flex-start" | "start" | "self-start" => style.align_self = AlignSelf::FlexStart,
+            "flex-end" | "end" | "self-end" => style.align_self = AlignSelf::FlexEnd,
+            "center" => style.align_self = AlignSelf::Center,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.flex {
+        apply_flex_shorthand(style, v, elem_fs);
+    }
+    if let Some((_, v)) = &w.flex_grow {
+        if let Ok(n) = v.trim().parse::<f32>() {
+            if n.is_finite() && n >= 0.0 {
+                style.flex_grow = n;
+            }
+        }
+    }
+    if let Some((_, v)) = &w.flex_shrink {
+        if let Ok(n) = v.trim().parse::<f32>() {
+            if n.is_finite() && n >= 0.0 {
+                style.flex_shrink = n;
+            }
+        }
+    }
+    if let Some((_, v)) = &w.flex_basis {
+        style.flex_basis = parse_flex_basis(v, elem_fs);
+    }
+    if let Some((_, v)) = &w.gap {
+        let parts: Vec<&str> = v.split_ascii_whitespace().collect();
+        if let Some(first) = parts.first() {
+            if let Some(px) = parse_gap_length(first, elem_fs) {
+                style.row_gap = px;
+                style.column_gap = px;
+            }
+        }
+        if let Some(second) = parts.get(1) {
+            if let Some(px) = parse_gap_length(second, elem_fs) {
+                style.column_gap = px;
+            }
+        }
+    }
+    if let Some((_, v)) = &w.row_gap {
+        if let Some(px) = parse_gap_length(v, elem_fs) {
+            style.row_gap = px;
+        }
+    }
+    if let Some((_, v)) = &w.column_gap {
+        if let Some(px) = parse_gap_length(v, elem_fs) {
+            style.column_gap = px;
+        }
+    }
+}
+
+fn parse_font_family(val: &str) -> Option<FontFamily> {
+    for raw in val.split(',') {
+        let name = raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "sans-serif" | "sans" | "system-ui" | "ui-sans-serif" | "arial" | "helvetica" => {
+                return Some(FontFamily::SansSerif);
+            }
+            "serif" | "ui-serif" | "times" | "times new roman" | "georgia" => {
+                return Some(FontFamily::Serif);
+            }
+            "monospace" | "ui-monospace" | "mono" | "courier" | "courier new" | "menlo"
+            | "consolas" => {
+                return Some(FontFamily::Monospace);
+            }
+            _ => {}
+        }
+    }
+    // Unknown named families still resolve to the default generic.
+    if val.trim().is_empty() {
+        None
+    } else {
+        Some(FontFamily::SansSerif)
+    }
+}
+
+fn parse_align_items(val: &str) -> Option<AlignItems> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "stretch" | "normal" => Some(AlignItems::Stretch),
+        "flex-start" | "start" | "self-start" => Some(AlignItems::FlexStart),
+        "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
+        "center" => Some(AlignItems::Center),
+        _ => None,
+    }
+}
+
+fn parse_gap_length(val: &str, elem_fs: f32) -> Option<f32> {
+    if val.trim().eq_ignore_ascii_case("normal") {
+        return Some(0.0);
+    }
+    parse_length(val, elem_fs, 16.0, 800.0).map(|px| px.max(0.0))
+}
+
+fn parse_flex_basis(val: &str, elem_fs: f32) -> FlexBasis {
+    let lower = val.trim().to_ascii_lowercase();
+    if lower == "auto" || lower == "content" || lower == "max-content" || lower == "min-content" {
+        FlexBasis::Auto
+    } else if let Some(px) = parse_length(&lower, elem_fs, 16.0, 800.0) {
+        FlexBasis::Length(px.max(0.0))
+    } else {
+        FlexBasis::Auto
+    }
+}
+
+fn apply_flex_shorthand(style: &mut ComputedStyle, val: &str, elem_fs: f32) {
+    let lower = val.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 0.0;
+            style.flex_basis = FlexBasis::Auto;
+            return;
+        }
+        "auto" => {
+            style.flex_grow = 1.0;
+            style.flex_shrink = 1.0;
+            style.flex_basis = FlexBasis::Auto;
+            return;
+        }
+        "initial" => {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 1.0;
+            style.flex_basis = FlexBasis::Auto;
+            return;
+        }
+        _ => {}
+    }
+
+    let parts: Vec<&str> = lower.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        [one] => {
+            if let Ok(n) = one.parse::<f32>() {
+                if n.is_finite() && n >= 0.0 {
+                    style.flex_grow = n;
+                    style.flex_shrink = 1.0;
+                    style.flex_basis = FlexBasis::Length(0.0);
+                    return;
+                }
+            }
+            style.flex_basis = parse_flex_basis(one, elem_fs);
+        }
+        [a, b] => {
+            if let Ok(g) = a.parse::<f32>() {
+                if g.is_finite() && g >= 0.0 {
+                    style.flex_grow = g;
+                }
+            }
+            if let Ok(s) = b.parse::<f32>() {
+                if s.is_finite() && s >= 0.0 {
+                    style.flex_shrink = s;
+                    style.flex_basis = FlexBasis::Length(0.0);
+                    return;
+                }
+            }
+            style.flex_basis = parse_flex_basis(b, elem_fs);
+        }
+        [a, b, c, ..] => {
+            if let Ok(g) = a.parse::<f32>() {
+                if g.is_finite() && g >= 0.0 {
+                    style.flex_grow = g;
+                }
+            }
+            if let Ok(s) = b.parse::<f32>() {
+                if s.is_finite() && s >= 0.0 {
+                    style.flex_shrink = s;
+                }
+            }
+            style.flex_basis = parse_flex_basis(c, elem_fs);
+        }
+        _ => {}
     }
 }
 
@@ -1591,5 +1982,46 @@ mod tests {
         let bs = doc.get(b).unwrap().computed().unwrap();
         assert_eq!(bs.display, Display::Flex);
         assert_eq!(bs.background, Some(Color::rgb(238, 238, 238)));
+    }
+
+    #[test]
+    fn parses_flexbox_and_font_family() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                .row { display: flex; flex-direction: row-reverse; flex-wrap: wrap;
+                       justify-content: space-between; align-items: center;
+                       gap: 8px 12px; font-family: "Courier New", monospace; }
+                .item { flex: 2 1 40px; align-self: flex-end; }
+                .inline { display: inline-flex; }
+            </style></head><body>
+                <div class="row"><span class="item">A</span></div>
+                <div class="inline">B</div>
+            </body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        let row = doc.query_selector(".row").unwrap();
+        let rs = doc.get(row).unwrap().computed().unwrap();
+        assert_eq!(rs.display, Display::Flex);
+        assert_eq!(rs.flex_direction, FlexDirection::RowReverse);
+        assert_eq!(rs.flex_wrap, FlexWrap::Wrap);
+        assert_eq!(rs.justify_content, JustifyContent::SpaceBetween);
+        assert_eq!(rs.align_items, AlignItems::Center);
+        assert_eq!(rs.row_gap, 8.0);
+        assert_eq!(rs.column_gap, 12.0);
+        assert_eq!(rs.font_family, FontFamily::Monospace);
+
+        let item = doc.query_selector(".item").unwrap();
+        let is = doc.get(item).unwrap().computed().unwrap();
+        assert_eq!(is.flex_grow, 2.0);
+        assert_eq!(is.flex_shrink, 1.0);
+        assert_eq!(is.flex_basis, FlexBasis::Length(40.0));
+        assert_eq!(is.align_self, AlignSelf::FlexEnd);
+        assert_eq!(is.font_family, FontFamily::Monospace);
+
+        let inline = doc.query_selector(".inline").unwrap();
+        assert_eq!(
+            doc.get(inline).unwrap().computed().unwrap().display,
+            Display::InlineFlex
+        );
     }
 }

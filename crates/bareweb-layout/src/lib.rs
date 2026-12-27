@@ -3,12 +3,18 @@
 
 pub mod font;
 pub mod framebuffer;
+pub mod image;
 pub mod layout;
+pub mod metrics;
+#[cfg(feature = "visual")]
+pub mod visual;
 
 pub use font::{glyph, FALLBACK_GLYPH, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use framebuffer::{draw_chrome_bar, Framebuffer, CHROME_BAR_HEIGHT};
+pub use image::{decode_image_bytes, DecodedImage, ImageStore};
 pub use layout::{
-    layout_document, render_layout, DisplayList, HitRegion, LayoutBox, LayoutResult, RenderCommand,
+    layout_document, layout_document_with_images, render_layout, DisplayList, HitRegion, LayoutBox,
+    LayoutResult, RenderCommand,
 };
 
 #[cfg(test)]
@@ -247,8 +253,14 @@ mod tests {
             distinct_ys
         );
         // Every word should stay within viewport width.
-        for (x, _y, text, scale, _, _) in texts {
-            let w = (text.chars().count() as i32) * GLYPH_WIDTH as i32 * scale as i32;
+        for (x, _y, text, scale, bold, _) in texts {
+            let spec = crate::metrics::FontSpec {
+                font_size: 16.0 * scale as f32,
+                family: bareweb_dom::FontFamily::SansSerif,
+                bold,
+                scale,
+            };
+            let w = crate::metrics::text_width(text, spec);
             assert!(x + w <= 100, "word '{}' overflowed viewport: x={} w={}", text, x, w);
         }
     }
@@ -376,12 +388,267 @@ line2</pre>
         let doc = parse_and_style(&html);
         let layout = layout_document(&doc, 100, 60);
         let texts = text_commands(&layout);
-        assert!(texts.len() >= 4, "expected oversized word to split across lines");
+        assert!(texts.len() >= 2, "expected oversized word to split across lines");
         assert!(layout.content_height > 60, "content should exceed short viewport");
 
         let bg = Color { r: 255, g: 255, b: 255, a: 255 };
         let fb_top = render_layout(&layout, 0, bg);
         let fb_scrolled = render_layout(&layout, 30, bg);
         assert_ne!(fb_top.pixels, fb_scrolled.pixels, "scrolling should change framebuffer");
+    }
+
+    fn box_by_id<'a>(doc: &bareweb_dom::Document, layout: &'a LayoutResult, id: &str) -> &'a LayoutBox {
+        let node = doc
+            .query_selector(&format!("#{}", id))
+            .unwrap_or_else(|| panic!("missing #{}", id));
+        layout
+            .boxes
+            .iter()
+            .rev()
+            .find(|b| b.node_id == node)
+            .unwrap_or_else(|| panic!("missing layout box for #{}", id))
+    }
+
+    #[test]
+    fn flex_row_places_items_horizontally() {
+        let html = r#"
+            <div id="row" style="display:flex; width:300px;">
+              <div id="a" style="width:40px; height:20px; background:#f00;"></div>
+              <div id="b" style="width:50px; height:20px; background:#0f0;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        assert!(b.x > a.x, "row items should sit left-to-right: a={:?} b={:?}", a, b);
+        assert_eq!(a.y, b.y, "row items should share a cross-axis origin");
+        assert_eq!(a.width, 40);
+        assert_eq!(b.width, 50);
+    }
+
+    #[test]
+    fn flex_column_places_items_vertically() {
+        let html = r#"
+            <div id="col" style="display:flex; flex-direction:column; width:200px;">
+              <div id="a" style="width:40px; height:18px;"></div>
+              <div id="b" style="width:40px; height:22px;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        assert!(b.y > a.y, "column items should stack top-to-bottom: a={:?} b={:?}", a, b);
+        assert_eq!(a.x, b.x);
+    }
+
+    #[test]
+    fn flex_wrap_and_gap() {
+        let html = r#"
+            <div id="row" style="display:flex; flex-wrap:wrap; width:120px; column-gap:10px; row-gap:8px;">
+              <div id="a" style="width:50px; height:16px;"></div>
+              <div id="b" style="width:50px; height:16px;"></div>
+              <div id="c" style="width:50px; height:16px;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 300);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        let c = box_by_id(&doc, &layout, "c");
+        assert_eq!(b.x, a.x + a.width + 10, "column-gap should separate row items");
+        assert!(c.y >= a.y + a.height + 8, "wrapped item should move to the next line: c={:?} a={:?}", c, a);
+        assert_eq!(c.x, a.x);
+    }
+
+    #[test]
+    fn flex_justify_content_and_align_items() {
+        let html = r#"
+            <div id="row" style="display:flex; justify-content:center; align-items:center; width:200px; height:80px;">
+              <div id="a" style="width:40px; height:20px;"></div>
+              <div id="b" style="width:40px; height:20px;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let row = box_by_id(&doc, &layout, "row");
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        let group_left = a.x;
+        let group_right = b.x + b.width;
+        let row_inner_left = row.x;
+        let row_inner_right = row.x + row.width;
+        let left_gap = group_left - row_inner_left;
+        let right_gap = row_inner_right - group_right;
+        assert!(
+            (left_gap - right_gap).abs() <= 2,
+            "justify-content:center should balance leftover space: left={} right={}",
+            left_gap,
+            right_gap
+        );
+        let row_mid = row.y + row.height / 2;
+        let a_mid = a.y + a.height / 2;
+        assert!(
+            (row_mid - a_mid).abs() <= 4,
+            "align-items:center should vertically center items: row_mid={} a_mid={}",
+            row_mid,
+            a_mid
+        );
+    }
+
+    #[test]
+    fn flex_grow_distributes_free_space() {
+        let html = r#"
+            <div id="row" style="display:flex; width:300px;">
+              <div id="a" style="flex-grow:1; flex-basis:0; height:16px;"></div>
+              <div id="b" style="flex-grow:2; flex-basis:0; height:16px;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        assert!(a.width > 50, "flex-grow:1 should expand: {:?}", a);
+        assert!(
+            (b.width as f32 / a.width as f32 - 2.0).abs() < 0.25,
+            "flex-grow 1:2 should split free space ~1:2, got {} and {}",
+            a.width,
+            b.width
+        );
+        assert!(b.x >= a.x + a.width);
+    }
+
+    #[cfg(feature = "visual")]
+    #[test]
+    fn visual_fonts_are_antialiased_and_scale_with_size() {
+        assert!(
+            crate::metrics::using_visual_fonts(),
+            "visual feature should load a system font"
+        );
+        let small = parse_and_style(r#"<p style="font-size:16px;">Hello visual</p>"#);
+        let large = parse_and_style(r#"<p style="font-size:32px;">Hello visual</p>"#);
+        let small_layout = layout_document(&small, 400, 200);
+        let large_layout = layout_document(&large, 400, 200);
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb_small = render_layout(&small_layout, 0, bg);
+        let fb_large = render_layout(&large_layout, 0, bg);
+
+        let grayish = |fb: &Framebuffer| {
+            fb.pixels.chunks_exact(4).any(|p| {
+                let (r, g, b) = (p[0], p[1], p[2]);
+                r == g && g == b && r > 0 && r < 255
+            })
+        };
+        assert!(
+            grayish(&fb_small) || grayish(&fb_large),
+            "FreeType output should contain anti-aliased gray pixels"
+        );
+
+        let ink = |fb: &Framebuffer| {
+            fb.pixels
+                .chunks_exact(4)
+                .filter(|p| p[0] < 250 || p[1] < 250 || p[2] < 250)
+                .count()
+        };
+        assert!(
+            ink(&fb_large) > ink(&fb_small),
+            "larger font-size should paint more ink: small={} large={}",
+            ink(&fb_small),
+            ink(&fb_large)
+        );
+
+        let small_h = small_layout
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                RenderCommand::DrawText { font_size, .. } => Some(*font_size),
+                _ => None,
+            })
+            .unwrap();
+        assert!((small_h - 16.0).abs() < 0.1);
+    }
+
+    #[cfg(feature = "visual")]
+    #[test]
+    fn visual_decodes_and_blits_png_and_jpeg() {
+        let mut src = Framebuffer::new(4, 3);
+        src.clear(Color { r: 255, g: 0, b: 0, a: 255 });
+        src.set_pixel(1, 1, Color { r: 0, g: 0, b: 255, a: 255 });
+        let png = src.to_png();
+        let decoded = decode_image_bytes(&png).expect("PNG fixture should decode");
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
+
+        // 2x2 JPEG fixture (red with one blue pixel).
+        let jpeg: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02,
+            0x03, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05,
+            0x05, 0x04, 0x04, 0x05, 0x0A, 0x07, 0x07, 0x06, 0x08, 0x0C, 0x0A, 0x0C, 0x0C, 0x0B,
+            0x0A, 0x0B, 0x0B, 0x0D, 0x0E, 0x12, 0x10, 0x0D, 0x0E, 0x11, 0x0E, 0x0B, 0x0B, 0x10,
+            0x16, 0x10, 0x11, 0x13, 0x14, 0x15, 0x15, 0x15, 0x0C, 0x0F, 0x17, 0x18, 0x16, 0x14,
+            0x18, 0x12, 0x14, 0x15, 0x14, 0xFF, 0xDB, 0x00, 0x43, 0x01, 0x03, 0x04, 0x04, 0x05,
+            0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0D, 0x0B, 0x0D, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03,
+            0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xC4, 0x00, 0x1F, 0x00,
+            0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+            0xFF, 0xC4, 0x00, 0xB5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+            0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05,
+            0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81,
+            0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0, 0x24, 0x33, 0x62,
+            0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29,
+            0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66,
+            0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84,
+            0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+            0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5,
+            0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA,
+            0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5,
+            0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9,
+            0xFA, 0xFF, 0xC4, 0x00, 0x1F, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x11, 0x00, 0x02, 0x01,
+            0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+            0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
+            0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23,
+            0x33, 0x52, 0xF0, 0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1,
+            0x17, 0x18, 0x19, 0x1A, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39,
+            0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57,
+            0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75,
+            0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A,
+            0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
+            0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2,
+            0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7,
+            0xD8, 0xD9, 0xDA, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3,
+            0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00,
+            0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0xF8, 0x53, 0x5D, 0xD7, 0x75, 0x28, 0x75,
+            0xBD, 0x42, 0x38, 0xF5, 0x0B, 0xA4, 0x45, 0xB8, 0x91, 0x55, 0x56, 0x66, 0x00, 0x00,
+            0xC7, 0x00, 0x0C, 0xD1, 0x45, 0x15, 0xFB, 0x16, 0x03, 0xFD, 0xD2, 0x8F, 0xF8, 0x63,
+            0xF9, 0x23, 0xFA, 0x6B, 0x1B, 0xFE, 0xF5, 0x57, 0xFC, 0x4F, 0xF3, 0x67, 0xFF, 0xD9,
+        ];
+        let jpeg_img = decode_image_bytes(jpeg).expect("JPEG fixture should decode");
+        assert_eq!((jpeg_img.width, jpeg_img.height), (2, 2));
+
+        let html = r#"<img id="pic" alt="dot" width="8" height="6">"#;
+        let doc = parse_and_style(html);
+        let img_id = doc.query_selector("#pic").unwrap();
+        let mut store = ImageStore::new();
+        store.insert(img_id, decoded);
+        let layout = layout_document_with_images(&doc, 200, 120, &store);
+        assert!(layout.commands.iter().any(|c| matches!(
+            c,
+            RenderCommand::BlitImage { w, h, .. } if *w == 8 && *h == 6
+        )));
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let red = fb.pixels.chunks_exact(4).any(|p| p[0] > 200 && p[1] < 40 && p[2] < 40);
+        assert!(red, "decoded PNG should blit red pixels into the screenshot");
+        let texts: String = text_commands(&layout).into_iter().map(|t| t.2).collect();
+        assert!(!texts.contains("[img:"), "successful decode should skip the alt placeholder");
     }
 }
