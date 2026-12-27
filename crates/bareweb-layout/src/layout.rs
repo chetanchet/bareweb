@@ -3,8 +3,8 @@
 //! that map GUI clicks directly back to `bareweb_dom::NodeId`s.
 
 use bareweb_dom::{
-    AlignItems, AlignSelf, Color, ComputedStyle, Display, Document, FlexBasis, FontFamily, NodeId,
-    NodeKind, TextAlign,
+    AlignItems, AlignSelf, Color, ComputedStyle, Display, Document, FlexBasis, Float, FontFamily,
+    NodeId, NodeKind, TextAlign,
 };
 
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
@@ -127,12 +127,12 @@ impl LayoutResult {
 
 /// Inherited inline/text context propagated down the DOM tree during layout.
 #[derive(Debug, Clone)]
-struct TextStyle {
+pub(crate) struct TextStyle {
     color: Color,
     scale: u32,
     bold: bool,
     underline: bool,
-    align: TextAlign,
+    pub(crate) align: TextAlign,
     preformatted: bool,
     active_link: Option<NodeId>,
     font_size: f32,
@@ -177,14 +177,19 @@ struct InlineRun {
     hit_node: Option<NodeId>,
 }
 
-struct Layouter<'a> {
-    doc: &'a Document,
-    images: &'a ImageStore,
-    commands: DisplayList,
-    hits: Vec<HitRegion>,
-    boxes: Vec<LayoutBox>,
-    content_height: i32,
-    shrink_to_fit: bool,
+pub(crate) struct Layouter<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) images: &'a ImageStore,
+    pub(crate) commands: DisplayList,
+    pub(crate) hits: Vec<HitRegion>,
+    pub(crate) boxes: Vec<LayoutBox>,
+    pub(crate) content_height: i32,
+    pub(crate) shrink_to_fit: bool,
+    /// Occupied left/right float widths for the current block formatting context.
+    pub(crate) float_left: i32,
+    pub(crate) float_right: i32,
+    pub(crate) float_bottom: i32,
+    pub(crate) last_cell_used_width: i32,
 }
 
 impl<'a> Layouter<'a> {
@@ -197,10 +202,14 @@ impl<'a> Layouter<'a> {
             boxes: Vec::new(),
             content_height: 0,
             shrink_to_fit: false,
+            float_left: 0,
+            float_right: 0,
+            float_bottom: 0,
+            last_cell_used_width: 0,
         }
     }
 
-    fn record_box(&mut self, node_id: NodeId, x: i32, y: i32, width: i32, height: i32) {
+    pub(crate) fn record_box(&mut self, node_id: NodeId, x: i32, y: i32, width: i32, height: i32) {
         self.boxes.push(LayoutBox {
             node_id,
             x,
@@ -231,7 +240,7 @@ impl<'a> Layouter<'a> {
         });
     }
 
-    fn note_bottom(&mut self, y: i32) {
+    pub(crate) fn note_bottom(&mut self, y: i32) {
         if y > self.content_height {
             self.content_height = y;
         }
@@ -247,7 +256,7 @@ impl<'a> Layouter<'a> {
         self.note_bottom(cursor_y + DEFAULT_PAGE_PAD_Y);
     }
 
-    fn layout_children(
+    pub(crate) fn layout_children(
         &mut self,
         parent: NodeId,
         x: i32,
@@ -256,7 +265,8 @@ impl<'a> Layouter<'a> {
         inherited: &TextStyle,
     ) {
         let children: Vec<NodeId> = self.doc.children(parent).to_vec();
-        let mut inline_ctx = InlineCursor::new(x, avail_w, *cursor_y, inherited.align);
+        let (flow_x, flow_w) = self.flow_box(x, avail_w, *cursor_y);
+        let mut inline_ctx = InlineCursor::new(flow_x, flow_w, *cursor_y, inherited.align);
 
         for child_id in children {
             let Some(node) = self.doc.get(child_id) else {
@@ -360,18 +370,32 @@ impl<'a> Layouter<'a> {
                                 hit,
                             );
                         }
-                        Display::Block | Display::Flex | Display::InlineFlex | Display::ListItem => {
+                        _ => {
                             inline_ctx.flush_all(self, cursor_y);
-                            self.layout_block(
-                                child_id,
-                                tag_l,
-                                computed,
-                                x,
-                                avail_w,
-                                cursor_y,
-                                &child_style,
-                            );
-                            inline_ctx.reset(*cursor_y);
+                            if computed.float != Float::None {
+                                self.layout_float(
+                                    child_id,
+                                    tag_l,
+                                    computed,
+                                    x,
+                                    avail_w,
+                                    *cursor_y,
+                                    &child_style,
+                                );
+                            } else {
+                                let (fx, fw) = self.flow_box(x, avail_w, *cursor_y);
+                                self.layout_block(
+                                    child_id,
+                                    tag_l,
+                                    computed,
+                                    fx,
+                                    fw,
+                                    cursor_y,
+                                    &child_style,
+                                );
+                            }
+                            let (fx, fw) = self.flow_box(x, avail_w, *cursor_y);
+                            inline_ctx = InlineCursor::new(fx, fw, *cursor_y, inherited.align);
                         }
                     }
                 }
@@ -379,6 +403,58 @@ impl<'a> Layouter<'a> {
         }
 
         inline_ctx.flush_all(self, cursor_y);
+        if *cursor_y < self.float_bottom {
+            *cursor_y = self.float_bottom;
+        }
+    }
+
+    fn flow_box(&self, x: i32, avail_w: i32, y: i32) -> (i32, i32) {
+        if y < self.float_bottom {
+            let left = self.float_left;
+            let right = self.float_right;
+            let w = (avail_w - left - right).max(GLYPH_WIDTH as i32);
+            (x + left, w)
+        } else {
+            (x, avail_w)
+        }
+    }
+
+    fn layout_float(
+        &mut self,
+        node_id: NodeId,
+        tag: &str,
+        computed: &ComputedStyle,
+        parent_x: i32,
+        parent_w: i32,
+        y: i32,
+        style: &TextStyle,
+    ) {
+        let specified = resolve_used_width(computed, parent_w);
+        let float_w = specified.unwrap_or((parent_w / 2).max(40)).min(parent_w).max(GLYPH_WIDTH as i32);
+        let x = if computed.float == Float::Right {
+            parent_x + parent_w - self.float_right - float_w
+        } else {
+            parent_x + self.float_left
+        };
+        let mut fy = y;
+        let prev = self.shrink_to_fit;
+        self.shrink_to_fit = specified.is_none();
+        self.layout_block(node_id, tag, computed, x, float_w, &mut fy, style);
+        self.shrink_to_fit = prev;
+        let used_w = self
+            .boxes
+            .iter()
+            .rev()
+            .find(|b| b.node_id == node_id)
+            .map(|b| b.width)
+            .unwrap_or(float_w);
+        if computed.float == Float::Right {
+            self.float_right += used_w;
+        } else {
+            self.float_left += used_w;
+        }
+        self.float_bottom = self.float_bottom.max(fy);
+        self.note_bottom(fy);
     }
 
     fn collect_inline_element(
@@ -483,10 +559,7 @@ impl<'a> Layouter<'a> {
 
                     let nested_style = derive_text_style(tag_l, computed, style, cid);
                     let nested_hit = if tag_l == "a" { Some(cid) } else { hit_node };
-                    if matches!(
-                        computed.display,
-                        Display::Block | Display::Flex | Display::InlineFlex | Display::ListItem
-                    ) {
+                    if computed.display.is_block_level() {
                         let mut y = inline_ctx.cur_y;
                         inline_ctx.flush_all(self, &mut y);
                         self.layout_block(
@@ -508,7 +581,7 @@ impl<'a> Layouter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_block(
+    pub(crate) fn layout_block(
         &mut self,
         node_id: NodeId,
         tag: &str,
@@ -553,14 +626,21 @@ impl<'a> Layouter<'a> {
 
         *cursor_y += mt;
 
-        let box_x = parent_x + ml;
+        let mut box_x = parent_x + ml;
         let max_box_w = (parent_w - ml - mr).max(GLYPH_WIDTH as i32);
-        let explicit_w = computed.width.filter(|w| *w > 0.0);
+        // Tables resolve percentage/fixed widths themselves so nested `%` is not applied twice.
+        let explicit_w = if computed.display.is_table() {
+            None
+        } else {
+            resolve_used_width(computed, max_box_w)
+        };
         let mut box_w = match explicit_w {
-            Some(w) => (w.round() as i32).min(max_box_w).max(GLYPH_WIDTH as i32),
+            Some(w) => w.min(max_box_w).max(GLYPH_WIDTH as i32),
             None => max_box_w,
         };
         let box_top = *cursor_y;
+        let cmd_start = self.commands.len();
+        let hit_start = self.hits.len();
 
         // Reserve space for background fill if element has a visible background color.
         let bg_cmd_idx = computed.background.and_then(|bg| {
@@ -583,6 +663,11 @@ impl<'a> Layouter<'a> {
         let content_w = (box_w - pl - pr - bullet_indent).max(GLYPH_WIDTH as i32);
         let mut inner_y = box_top + pt;
 
+        let saved_floats = (self.float_left, self.float_right, self.float_bottom);
+        self.float_left = 0;
+        self.float_right = 0;
+        self.float_bottom = 0;
+
         // Draw crisp bullet square for list items.
         if is_list_item {
             let bullet_size = (4 * style.scale.max(1) as i32).min(8);
@@ -597,14 +682,33 @@ impl<'a> Layouter<'a> {
             });
         }
 
-        if matches!(computed.display, Display::Flex | Display::InlineFlex) {
+        if computed.display.is_table() {
+            self.layout_table(node_id, computed, content_x, content_w, &mut inner_y, style);
+        } else if matches!(computed.display, Display::Flex | Display::InlineFlex) {
             self.layout_flex(node_id, computed, content_x, content_w, &mut inner_y, style);
         } else {
             self.layout_children(node_id, content_x, content_w, &mut inner_y, style);
         }
+        if inner_y < self.float_bottom {
+            inner_y = self.float_bottom;
+        }
+        self.float_left = saved_floats.0;
+        self.float_right = saved_floats.1;
+        self.float_bottom = saved_floats.2;
 
-        if self.shrink_to_fit && explicit_w.is_none() {
-            let used = self.used_right_since(box_x, box_top);
+        if computed.display.is_table() {
+            if let Some(b) = self.boxes.iter().rev().find(|b| b.node_id == node_id) {
+                box_w = b.width.max(GLYPH_WIDTH as i32);
+                box_x = b.x;
+            }
+            if let Some(idx) = bg_cmd_idx {
+                if let RenderCommand::FillRect { x, w, .. } = &mut self.commands[idx] {
+                    *x = box_x;
+                    *w = box_w;
+                }
+            }
+        } else if self.shrink_to_fit && explicit_w.is_none() {
+            let used = self.used_right_from(cmd_start, hit_start, box_x, box_top);
             let fitted = (used - box_x + pr).max(pl + pr + GLYPH_WIDTH as i32);
             box_w = fitted.min(max_box_w).max(GLYPH_WIDTH as i32);
             if let Some(idx) = bg_cmd_idx {
@@ -631,9 +735,19 @@ impl<'a> Layouter<'a> {
         self.note_bottom(box_top + box_h);
     }
 
-    fn used_right_since(&self, origin_x: i32, origin_y: i32) -> i32 {
+    pub(crate) fn used_right_since(&self, origin_x: i32, origin_y: i32) -> i32 {
+        self.used_right_from(0, 0, origin_x, origin_y)
+    }
+
+    pub(crate) fn used_right_from(
+        &self,
+        cmd_start: usize,
+        hit_start: usize,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> i32 {
         let mut right = origin_x;
-        for cmd in &self.commands {
+        for cmd in &self.commands[cmd_start..] {
             match cmd {
                 RenderCommand::FillRect { x, y, w, .. }
                 | RenderCommand::StrokeRect { x, y, w, .. }
@@ -669,7 +783,7 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        for hit in &self.hits {
+        for hit in &self.hits[hit_start..] {
             if hit.y >= origin_y {
                 right = right.max(hit.x + hit.w);
             }
@@ -970,8 +1084,8 @@ impl<'a> Layouter<'a> {
     }
 
     fn layout_img(&mut self, node_id: NodeId, x: i32, avail_w: i32, cursor_y: &mut i32) {
+        let computed = self.doc.get(node_id).and_then(|n| n.computed());
         if let Some(image) = self.images.get(node_id) {
-            let computed = self.doc.get(node_id).and_then(|n| n.computed());
             let (w, h) = resolve_image_size(
                 parse_dim_attr(self.doc.attr(node_id, "width")),
                 parse_dim_attr(self.doc.attr(node_id, "height")),
@@ -1004,16 +1118,71 @@ impl<'a> Layouter<'a> {
             return;
         }
 
-        let alt = self.doc.attr(node_id, "alt").unwrap_or("image");
+        let attr_w = parse_dim_attr(self.doc.attr(node_id, "width"))
+            .or_else(|| computed.and_then(|c| c.width.filter(|w| *w > 0.0)));
+        let attr_h = parse_dim_attr(self.doc.attr(node_id, "height"))
+            .or_else(|| computed.and_then(|c| c.height.filter(|h| *h > 0.0)));
+        let alt_attr = self.doc.attr(node_id, "alt");
+        let empty_alt = matches!(alt_attr, Some(""));
+        let src = self.doc.attr(node_id, "src").unwrap_or("");
+        let svg = is_svg_src(src);
+        let tiny = matches!((attr_w, attr_h), (Some(w), Some(h)) if w <= 24.0 && h <= 24.0)
+            || matches!(attr_w, Some(w) if w <= 24.0 && attr_h.is_none())
+            || matches!(attr_h, Some(h) if h <= 24.0 && attr_w.is_none());
+        let spacer = matches!(attr_w, Some(w) if w <= 1.0) || matches!(attr_h, Some(h) if h <= 1.0);
+
+        // Decorative / tracking images should not inflate table or header layout.
+        if spacer || (empty_alt && attr_w.is_none() && attr_h.is_none() && !svg) {
+            return;
+        }
+
+        if tiny || svg {
+            let w = attr_w
+                .map(|v| v.round() as i32)
+                .unwrap_or(if svg { 16 } else { 16 })
+                .max(1)
+                .min(avail_w.max(1));
+            let h = attr_h
+                .map(|v| v.round() as i32)
+                .unwrap_or(w)
+                .max(1);
+            *cursor_y += 1;
+            self.commands.push(RenderCommand::FillRect {
+                x,
+                y: *cursor_y,
+                w,
+                h,
+                color: Color { r: 236, g: 238, b: 242, a: 255 },
+            });
+            self.commands.push(RenderCommand::StrokeRect {
+                x,
+                y: *cursor_y,
+                w,
+                h,
+                color: DEFAULT_BORDER_COLOR,
+            });
+            self.record_box(node_id, x, *cursor_y, w, h);
+            *cursor_y += h + 2;
+            self.note_bottom(*cursor_y);
+            return;
+        }
+
+        let alt = alt_attr.unwrap_or("image");
         if alt.is_empty() {
             return;
         }
         let label = format!("[img: {}]", alt);
         let pad_x = 6;
-        let w = ((label.chars().count() as i32) * GLYPH_WIDTH as i32 + pad_x * 2)
+        let mut w = ((label.chars().count() as i32) * GLYPH_WIDTH as i32 + pad_x * 2)
             .min(avail_w)
             .max(40);
-        let h = GLYPH_HEIGHT as i32 + 6;
+        let mut h = GLYPH_HEIGHT as i32 + 6;
+        if let Some(aw) = attr_w {
+            w = (aw.round() as i32).max(1).min(avail_w.max(1));
+        }
+        if let Some(ah) = attr_h {
+            h = (ah.round() as i32).max(1);
+        }
         *cursor_y += 2;
         self.commands.push(RenderCommand::StrokeRect {
             x,
@@ -1022,19 +1191,21 @@ impl<'a> Layouter<'a> {
             h,
             color: DEFAULT_BORDER_COLOR,
         });
-        let max_chars = ((w - pad_x * 2) / GLYPH_WIDTH as i32).max(0) as usize;
-        let clipped: String = label.chars().take(max_chars).collect();
-        self.commands.push(RenderCommand::DrawText {
-            x: x + pad_x,
-            y: *cursor_y + 3,
-            text: clipped,
-            color: DEFAULT_MUTED_COLOR,
-            scale: 1,
-            bold: false,
-            underline: false,
-            font_size: 16.0,
-            family: FontFamily::SansSerif,
-        });
+        if w >= 24 && h >= 12 {
+            let max_chars = ((w - pad_x * 2) / GLYPH_WIDTH as i32).max(0) as usize;
+            let clipped: String = label.chars().take(max_chars).collect();
+            self.commands.push(RenderCommand::DrawText {
+                x: x + pad_x,
+                y: *cursor_y + 3,
+                text: clipped,
+                color: DEFAULT_MUTED_COLOR,
+                scale: 1,
+                bold: false,
+                underline: false,
+                font_size: 16.0,
+                family: FontFamily::SansSerif,
+            });
+        }
         self.record_box(node_id, x, *cursor_y, w, h);
         *cursor_y += h + 4;
         self.note_bottom(*cursor_y);
@@ -1457,7 +1628,7 @@ impl<'a> Layouter<'a> {
         }
     }
 
-    fn collect_plain_text(&self, node_id: NodeId) -> String {
+    pub(crate) fn collect_plain_text(&self, node_id: NodeId) -> String {
         let mut out = String::new();
         self.collect_plain_text_rec(node_id, &mut out);
         out
@@ -1776,8 +1947,22 @@ fn justify_offsets(
     }
 }
 
-fn is_skipped_element(tag: &str, computed: &ComputedStyle) -> bool {
-    if computed.display == Display::None {
+pub(crate) fn is_svg_src(src: &str) -> bool {
+    let s = src.trim().to_ascii_lowercase();
+    s.starts_with("data:image/svg")
+        || s.ends_with(".svg")
+        || s.contains(".svg?")
+        || s.contains(".svg#")
+}
+
+pub(crate) fn is_skipped_element(tag: &str, computed: &ComputedStyle) -> bool {
+    if computed.display == Display::None || computed.visibility_hidden {
+        return true;
+    }
+    if computed.overflow_hidden
+        && computed.width == Some(0.0)
+        && computed.height == Some(0.0)
+    {
         return true;
     }
     matches!(
@@ -1786,7 +1971,29 @@ fn is_skipped_element(tag: &str, computed: &ComputedStyle) -> bool {
     )
 }
 
-fn derive_text_style(
+pub(crate) fn resolve_used_width(computed: &ComputedStyle, containing: i32) -> Option<i32> {
+    if let Some(pct) = computed.width_pct {
+        let px = ((containing.max(0) as f32) * pct / 100.0).round() as i32;
+        return Some(px.max(0));
+    }
+    computed
+        .width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.round() as i32)
+}
+
+pub(crate) fn resolve_used_height(computed: &ComputedStyle, containing: i32) -> Option<i32> {
+    if let Some(pct) = computed.height_pct {
+        let px = ((containing.max(0) as f32) * pct / 100.0).round() as i32;
+        return Some(px.max(0));
+    }
+    computed
+        .height
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .map(|h| h.round() as i32)
+}
+
+pub(crate) fn derive_text_style(
     tag: &str,
     computed: &ComputedStyle,
     inherited: &TextStyle,
@@ -1839,7 +2046,7 @@ fn derive_text_style(
 }
 
 #[inline]
-fn px_i32(v: f32) -> i32 {
+pub(crate) fn px_i32(v: f32) -> i32 {
     if v.is_finite() && v > 0.0 {
         v.round() as i32
     } else {

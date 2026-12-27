@@ -6,6 +6,7 @@ pub mod framebuffer;
 pub mod image;
 pub mod layout;
 pub mod metrics;
+mod table;
 #[cfg(feature = "visual")]
 pub mod visual;
 
@@ -650,5 +651,272 @@ line2</pre>
         assert!(red, "decoded PNG should blit red pixels into the screenshot");
         let texts: String = text_commands(&layout).into_iter().map(|t| t.2).collect();
         assert!(!texts.contains("[img:"), "successful decode should skip the alt placeholder");
+    }
+
+    #[test]
+    fn table_cells_in_a_row_align_horizontally() {
+        let html = r#"
+            <table id="t" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td id="a">Alpha</td>
+                <td id="b">Bravo</td>
+                <td id="c">Charlie</td>
+              </tr>
+            </table>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 640, 240);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        let c = box_by_id(&doc, &layout, "c");
+        assert_eq!(a.y, b.y, "row cells should share a top edge: a={:?} b={:?}", a, b);
+        assert_eq!(b.y, c.y, "row cells should share a top edge: b={:?} c={:?}", b, c);
+        assert!(b.x > a.x, "cells should sit left-to-right: a={:?} b={:?}", a, b);
+        assert!(c.x > b.x, "cells should sit left-to-right: b={:?} c={:?}", b, c);
+        assert!(a.width > 0 && b.width > 0 && c.width > 0);
+        assert!(
+            a.width < 200 && b.width < 200,
+            "short cells should stay content-sized rather than splitting the table equally: a={} b={} c={}",
+            a.width,
+            b.width,
+            c.width
+        );
+    }
+
+    #[test]
+    fn table_colspan_cellpadding_and_spacing() {
+        let html = r#"
+            <table id="t" cellpadding="6" cellspacing="8" width="300">
+              <tr>
+                <td id="span" colspan="2">Wide</td>
+              </tr>
+              <tr>
+                <td id="left">L</td>
+                <td id="right">R</td>
+              </tr>
+            </table>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 240);
+        let span = box_by_id(&doc, &layout, "span");
+        let left = box_by_id(&doc, &layout, "left");
+        let right = box_by_id(&doc, &layout, "right");
+        assert!(
+            span.width >= left.width + right.width,
+            "colspan=2 should cover both columns: span={:?} left={:?} right={:?}",
+            span,
+            left,
+            right
+        );
+        assert!(right.x >= left.x + left.width, "cellspacing should separate columns");
+        assert!(left.y > span.y, "second row should sit below the colspan row");
+        assert!(left.width > 12, "cellpadding should contribute to cell width: {:?}", left);
+    }
+
+    #[test]
+    fn table_percentage_and_fixed_widths() {
+        let html = r#"
+            <table id="pct" width="50%" cellpadding="0" cellspacing="0">
+              <tr><td id="p1">One</td><td id="p2">Two</td></tr>
+            </table>
+            <table id="fixed" width="240" cellpadding="0" cellspacing="0">
+              <tr>
+                <td id="f1" width="80">A</td>
+                <td id="f2" width="160">B</td>
+              </tr>
+            </table>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 500, 300);
+        let pct = box_by_id(&doc, &layout, "pct");
+        let fixed = box_by_id(&doc, &layout, "fixed");
+        let f1 = box_by_id(&doc, &layout, "f1");
+        let f2 = box_by_id(&doc, &layout, "f2");
+        // Viewport content width is less than 500 because of page padding; 50% should be near half.
+        assert!(
+            pct.width > 180 && pct.width < 280,
+            "percentage table width should resolve against the containing block, got {}",
+            pct.width
+        );
+        assert_eq!(fixed.width, 240);
+        assert!(f2.x > f1.x);
+        assert!(
+            (f1.width as i32 - 80).abs() <= 24,
+            "fixed first column should honor width=80, got {}",
+            f1.width
+        );
+        assert!(
+            f2.width > f1.width,
+            "second fixed column should be wider: f1={} f2={}",
+            f1.width,
+            f2.width
+        );
+    }
+
+    #[test]
+    fn nested_hn_style_table_keeps_story_rows_horizontal() {
+        let html = r##"
+            <center>
+            <table id="hnmain" border="0" cellpadding="0" cellspacing="0" width="85%" bgcolor="#f6f6ef">
+              <tr><td bgcolor="#ff6600">
+                <table border="0" cellpadding="0" cellspacing="0" width="100%">
+                  <tr>
+                    <td style="width:18px;padding-right:4px">
+                      <img src="y18.svg" width="18" height="18" alt="">
+                    </td>
+                    <td>Hacker News</td>
+                    <td align="right">login</td>
+                  </tr>
+                </table>
+              </td></tr>
+              <tr style="height:10px"></tr>
+              <tr><td>
+                <table border="0" cellpadding="0" cellspacing="0">
+                  <tr>
+                    <td id="rank" align="right" valign="top">1.</td>
+                    <td id="vote" valign="top">^</td>
+                    <td id="title">Example story title for layout</td>
+                  </tr>
+                  <tr>
+                    <td colspan="2"></td>
+                    <td id="sub">128 points by user</td>
+                  </tr>
+                </table>
+              </td></tr>
+            </table>
+            </center>
+        "##;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 1024, 720);
+        let rank = box_by_id(&doc, &layout, "rank");
+        let vote = box_by_id(&doc, &layout, "vote");
+        let title = box_by_id(&doc, &layout, "title");
+        let sub = box_by_id(&doc, &layout, "sub");
+        assert_eq!(rank.y, vote.y);
+        assert_eq!(vote.y, title.y);
+        assert!(vote.x > rank.x);
+        assert!(title.x > vote.x);
+        assert!(
+            rank.width < title.width && vote.width < title.width,
+            "rank/vote columns should stay narrower than the title: rank={} vote={} title={}",
+            rank.width,
+            vote.width,
+            title.width
+        );
+        assert!(sub.y > title.y, "subtext should sit on the following row");
+        assert!(
+            sub.x >= title.x - 2,
+            "subtext should align under the title column, sub={:?} title={:?}",
+            sub,
+            title
+        );
+        let texts: String = text_commands(&layout).into_iter().map(|t| t.2).collect::<Vec<_>>().join(" ");
+        assert!(texts.contains("Hacker") && texts.contains("News"), "texts={}", texts);
+        assert!(
+            texts.contains("Example") && texts.contains("story") && texts.contains("title"),
+            "texts={}",
+            texts
+        );
+        assert!(
+            !texts.contains("[img:"),
+            "tiny SVG logo should not become a large placeholder, texts={}",
+            texts
+        );
+        let hn = box_by_id(&doc, &layout, "hnmain");
+        assert!(hn.width > 700 && hn.width < 950, "85% table width, got {}", hn.width);
+    }
+
+    #[test]
+    fn table_header_body_footer_groups() {
+        let html = r#"
+            <table id="t" cellpadding="2" cellspacing="0" border="1">
+              <thead><tr><th id="h1">Name</th><th id="h2">Value</th></tr></thead>
+              <tbody><tr><td id="b1">Alpha</td><td id="b2">1</td></tr></tbody>
+              <tfoot><tr><td id="f1">Total</td><td id="f2">1</td></tr></tfoot>
+            </table>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 480, 240);
+        let h1 = box_by_id(&doc, &layout, "h1");
+        let h2 = box_by_id(&doc, &layout, "h2");
+        let b1 = box_by_id(&doc, &layout, "b1");
+        let f1 = box_by_id(&doc, &layout, "f1");
+        assert_eq!(h1.y, h2.y);
+        assert!(h2.x > h1.x);
+        assert!(b1.y > h1.y);
+        assert!(f1.y > b1.y, "footer should follow body: f1={:?} b1={:?}", f1, b1);
+        assert_eq!(h1.x, b1.x);
+    }
+
+    #[test]
+    fn hidden_visibility_and_collapsed_boxes_are_skipped() {
+        let html = r#"
+            <p>KeepMe</p>
+            <div hidden>HiddenAttr</div>
+            <div style="display:none">DisplayNone</div>
+            <div style="visibility:hidden">VisHidden</div>
+            <div style="width:0;height:0;overflow:hidden">Collapsed</div>
+            <p>AfterHidden</p>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 500, 240);
+        let joined: String = text_commands(&layout)
+            .into_iter()
+            .map(|t| t.2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("KeepMe"));
+        assert!(joined.contains("AfterHidden"));
+        assert!(!joined.contains("HiddenAttr"));
+        assert!(!joined.contains("DisplayNone"));
+        assert!(!joined.contains("VisHidden"));
+        assert!(!joined.contains("Collapsed"));
+    }
+
+    #[test]
+    fn tiny_svg_and_spacer_images_do_not_use_large_placeholders() {
+        let html = r#"
+            <p>Before</p>
+            <img src="y18.svg" width="18" height="18" alt="logo">
+            <img src="pixel.gif" width="1" height="1" alt="">
+            <img alt="logo">
+            <p>After</p>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 240);
+        let texts: Vec<&str> = text_commands(&layout).into_iter().map(|t| t.2).collect();
+        assert!(texts.iter().any(|t| *t == "Before"));
+        assert!(texts.iter().any(|t| *t == "After"));
+        assert!(texts.iter().any(|t| *t == "[img: logo]"));
+        assert!(
+            !texts.iter().any(|t| t.contains("[img: logo]") && t.len() > 12),
+            "unexpected placeholder text: {:?}",
+            texts
+        );
+        let svg_box = layout.boxes.iter().find(|b| {
+            doc.tag(b.node_id) == Some("img") && b.width == 18 && b.height == 18
+        });
+        assert!(svg_box.is_some(), "18x18 SVG should occupy a compact box, boxes={:?}", layout.boxes);
+    }
+
+    #[test]
+    fn float_right_sidebar_does_not_force_following_block_below_when_space_remains() {
+        let html = r#"
+            <div id="wrap" style="width:300px;">
+              <div id="side" style="float:right; width:80px; height:40px; background:#ccc;">Side</div>
+              <p id="main">Main content beside the sidebar.</p>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 240);
+        let side = box_by_id(&doc, &layout, "side");
+        let main = box_by_id(&doc, &layout, "main");
+        assert!(side.x > main.x, "float:right should sit to the right of in-flow content: side={:?} main={:?}", side, main);
+        assert!(
+            main.y < side.y + side.height,
+            "main content should start beside the float rather than fully below it: side={:?} main={:?}",
+            side,
+            main
+        );
     }
 }
