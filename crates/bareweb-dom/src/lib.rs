@@ -5,7 +5,7 @@ pub mod html;
 
 pub use css::{
     apply_styles, parse_color, AlignItems, AlignSelf, Color, ComputedStyle, Display, FlexBasis,
-    FlexDirection, FlexWrap, FontFamily, JustifyContent, TextAlign,
+    FlexDirection, FlexWrap, Float, FontFamily, JustifyContent, TextAlign, VerticalAlign,
 };
 pub use dom::{Document, Node, NodeId, NodeKind};
 pub use extract::{

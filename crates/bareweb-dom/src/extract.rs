@@ -659,7 +659,13 @@ fn extract_node(ctx: &mut ExtractCtx<'_>, id: NodeId) {
                 _ => {
                     let is_block = matches!(
                         computed.display,
-                        Display::Block | Display::Flex | Display::ListItem
+                        Display::Block
+                            | Display::Flex
+                            | Display::ListItem
+                            | Display::Table
+                            | Display::InlineTable
+                            | Display::TableRow
+                            | Display::TableCaption
                     ) || is_semantic_block(tag);
                     if is_block {
                         ensure_newline(ctx.text);

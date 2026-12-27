@@ -39,11 +39,79 @@ pub enum Display {
     Flex,
     InlineFlex,
     ListItem,
+    Table,
+    InlineTable,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableCaption,
 }
 
 impl Default for Display {
     fn default() -> Self {
         Self::Inline
+    }
+}
+
+impl Display {
+    /// Tables and table-internal boxes participate in table formatting.
+    pub fn is_table(self) -> bool {
+        matches!(self, Self::Table | Self::InlineTable)
+    }
+
+    pub fn is_table_internal(self) -> bool {
+        matches!(
+            self,
+            Self::TableRowGroup
+                | Self::TableHeaderGroup
+                | Self::TableFooterGroup
+                | Self::TableRow
+                | Self::TableCell
+                | Self::TableCaption
+        )
+    }
+
+    /// Block-level formatting contexts, including tables laid out in normal flow.
+    pub fn is_block_level(self) -> bool {
+        matches!(
+            self,
+            Self::Block
+                | Self::Flex
+                | Self::InlineFlex
+                | Self::ListItem
+                | Self::Table
+                | Self::InlineTable
+                | Self::TableCaption
+        ) || self.is_table_internal()
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl Default for VerticalAlign {
+    fn default() -> Self {
+        Self::Baseline
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+impl Default for Float {
+    fn default() -> Self {
+        Self::None
     }
 }
 
@@ -200,6 +268,20 @@ pub struct ComputedStyle {
     pub flex_basis: FlexBasis,
     pub row_gap: f32,
     pub column_gap: f32,
+    /// Percentage width (`85%`) resolved against the containing block at layout time.
+    pub width_pct: Option<f32>,
+    /// Percentage height resolved against the containing block at layout time.
+    pub height_pct: Option<f32>,
+    pub visibility_hidden: bool,
+    pub vertical_align: VerticalAlign,
+    pub border_collapse: bool,
+    pub border_spacing_h: f32,
+    pub border_spacing_v: f32,
+    pub table_layout_fixed: bool,
+    pub float: Float,
+    pub overflow_hidden: bool,
+    /// Used border width in CSS pixels (tables/cells and presentational `border=`).
+    pub border_width: f32,
 }
 
 impl Default for ComputedStyle {
@@ -234,6 +316,17 @@ impl Default for ComputedStyle {
             flex_basis: FlexBasis::Auto,
             row_gap: 0.0,
             column_gap: 0.0,
+            width_pct: None,
+            height_pct: None,
+            visibility_hidden: false,
+            vertical_align: VerticalAlign::Baseline,
+            border_collapse: false,
+            border_spacing_h: 0.0,
+            border_spacing_v: 0.0,
+            table_layout_fixed: false,
+            float: Float::None,
+            overflow_hidden: false,
+            border_width: 0.0,
         }
     }
 }
@@ -773,8 +866,9 @@ fn parse_stylesheet_block(css: &str, next_order: &mut u32, rules: &mut Vec<Rule>
                 let header = css[header_start..bp].trim().to_ascii_lowercase();
                 let block_end = find_matching_brace(css, bp);
                 let inner = &css[bp + 1..block_end];
-                // Unwrap @media screen / @media all / generic @media without print-only filter
-                if header.starts_with("@media") && !header.contains("print") {
+                // Apply screen/all media rules that match a desktop viewport.
+                // Mobile-only max-width queries (e.g. Hacker News at <=750px) stay inactive.
+                if header.starts_with("@media") && media_query_applies(&header) {
                     parse_stylesheet_block(inner, next_order, rules);
                 }
                 i = (block_end + 1).min(len);
@@ -958,6 +1052,17 @@ struct WinnerMap {
     gap: Option<(Priority, String)>,
     row_gap: Option<(Priority, String)>,
     column_gap: Option<(Priority, String)>,
+    visibility: Option<(Priority, String)>,
+    vertical_align: Option<(Priority, String)>,
+    border_collapse: Option<(Priority, String)>,
+    border_spacing: Option<(Priority, String)>,
+    table_layout: Option<(Priority, String)>,
+    float: Option<(Priority, String)>,
+    overflow: Option<(Priority, String)>,
+    overflow_x: Option<(Priority, String)>,
+    overflow_y: Option<(Priority, String)>,
+    border_width: Option<(Priority, String)>,
+    border: Option<(Priority, String)>,
 }
 
 impl WinnerMap {
@@ -1037,6 +1142,19 @@ impl WinnerMap {
             "gap" => Self::set(&mut self.gap, prio, v),
             "row-gap" => Self::set(&mut self.row_gap, prio, v),
             "column-gap" => Self::set(&mut self.column_gap, prio, v),
+            "visibility" => Self::set(&mut self.visibility, prio, v),
+            "vertical-align" => Self::set(&mut self.vertical_align, prio, v),
+            "border-collapse" => Self::set(&mut self.border_collapse, prio, v),
+            "border-spacing" => Self::set(&mut self.border_spacing, prio, v),
+            "table-layout" => Self::set(&mut self.table_layout, prio, v),
+            "float" => Self::set(&mut self.float, prio, v),
+            "overflow" => Self::set(&mut self.overflow, prio, v),
+            "overflow-x" => Self::set(&mut self.overflow_x, prio, v),
+            "overflow-y" => Self::set(&mut self.overflow_y, prio, v),
+            "border-width" => Self::set(&mut self.border_width, prio, v),
+            "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+                Self::set(&mut self.border, prio, v)
+            }
             "flex-flow" => {
                 for token in v.split_ascii_whitespace() {
                     let t = token.to_ascii_lowercase();
@@ -1097,7 +1215,7 @@ pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
     }
 
     while let Some((node_id, parent_style)) = stack.pop() {
-        let (tag, inline_style, has_hidden_attr) = match doc.get(node_id) {
+        let (tag, inline_style, has_hidden_attr, attrs) = match doc.get(node_id) {
             Some(Node {
                 kind: NodeKind::Element { tag, attrs, .. },
                 ..
@@ -1107,12 +1225,13 @@ pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
                     .find(|(k, _)| k == "style")
                     .map(|(_, v)| v.clone());
                 let hidden = attrs.iter().any(|(k, _)| k == "hidden");
-                (tag.clone(), inline, hidden)
+                (tag.clone(), inline, hidden, attrs.clone())
             }
             _ => continue,
         };
 
         let mut style = ua_default_style(&tag, &parent_style, has_hidden_attr);
+        apply_presentational_hints(&mut style, &tag, &attrs);
         let mut winners = WinnerMap::default();
 
         for rule in &rules {
@@ -1175,6 +1294,10 @@ fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> Com
         italic: parent.italic,
         underline: parent.underline,
         text_align: parent.text_align,
+        visibility_hidden: parent.visibility_hidden,
+        border_collapse: parent.border_collapse,
+        border_spacing_h: parent.border_spacing_h,
+        border_spacing_v: parent.border_spacing_v,
         ..ComputedStyle::default()
     };
 
@@ -1277,16 +1400,51 @@ fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> Com
             s.margin_bottom = 8.0;
         }
         "div" | "section" | "article" | "nav" | "header" | "footer" | "main" | "aside"
-        | "form" | "fieldset" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "figure"
-        | "figcaption" | "address" | "details" | "summary" | "dl" | "dt" | "dd" | "hgroup"
-        | "noscript" | "center" => {
+        | "form" | "fieldset" | "figure" | "figcaption" | "address" | "details" | "summary"
+        | "dl" | "dt" | "dd" | "hgroup" | "noscript" | "center" => {
             s.display = Display::Block;
+        }
+        "table" => {
+            s.display = Display::Table;
+            s.border_spacing_h = 2.0;
+            s.border_spacing_v = 2.0;
+        }
+        "thead" => {
+            s.display = Display::TableHeaderGroup;
+        }
+        "tbody" => {
+            s.display = Display::TableRowGroup;
+        }
+        "tfoot" => {
+            s.display = Display::TableFooterGroup;
+        }
+        "tr" => {
+            s.display = Display::TableRow;
+        }
+        "td" | "th" => {
+            s.display = Display::TableCell;
+            s.padding_top = 1.0;
+            s.padding_bottom = 1.0;
+            s.padding_left = 1.0;
+            s.padding_right = 1.0;
+            s.vertical_align = VerticalAlign::Middle;
+            if tag == "th" {
+                s.bold = true;
+                s.text_align = TextAlign::Center;
+            }
+        }
+        "caption" => {
+            s.display = Display::TableCaption;
+            s.text_align = TextAlign::Center;
+        }
+        "colgroup" | "col" => {
+            s.display = Display::None;
         }
         "a" => {
             s.color = Color::rgb(0, 0, 238);
             s.underline = true;
         }
-        "b" | "strong" | "th" => {
+        "b" | "strong" => {
             s.bold = true;
         }
         "em" | "i" | "cite" | "dfn" | "var" => {
@@ -1327,12 +1485,21 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
 
     if let Some((_, val)) = &w.display {
         match val.trim().to_ascii_lowercase().as_str() {
-            "block" | "flow-root" | "table" | "grid" => style.display = Display::Block,
+            "block" | "flow-root" | "grid" => style.display = Display::Block,
             "inline" | "inline-block" => style.display = Display::Inline,
             "inline-flex" => style.display = Display::InlineFlex,
             "none" => style.display = Display::None,
             "flex" => style.display = Display::Flex,
             "list-item" => style.display = Display::ListItem,
+            "table" => style.display = Display::Table,
+            "inline-table" => style.display = Display::InlineTable,
+            "table-row-group" => style.display = Display::TableRowGroup,
+            "table-header-group" => style.display = Display::TableHeaderGroup,
+            "table-footer-group" => style.display = Display::TableFooterGroup,
+            "table-row" => style.display = Display::TableRow,
+            "table-cell" => style.display = Display::TableCell,
+            "table-caption" => style.display = Display::TableCaption,
+            "table-column" | "table-column-group" => style.display = Display::None,
             _ => {}
         }
     }
@@ -1429,18 +1596,10 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
     }
 
     if let Some((_, v)) = &w.width {
-        if v.trim().eq_ignore_ascii_case("auto") {
-            style.width = None;
-        } else if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
-            style.width = Some(px);
-        }
+        apply_specified_size(v, elem_fs, 800.0, &mut style.width, &mut style.width_pct);
     }
     if let Some((_, v)) = &w.height {
-        if v.trim().eq_ignore_ascii_case("auto") {
-            style.height = None;
-        } else if let Some(px) = parse_length(v, elem_fs, 16.0, 600.0) {
-            style.height = Some(px);
-        }
+        apply_specified_size(v, elem_fs, 600.0, &mut style.height, &mut style.height_pct);
     }
 
     if let Some((_, v)) = &w.flex_direction {
@@ -1527,6 +1686,256 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
     if let Some((_, v)) = &w.column_gap {
         if let Some(px) = parse_gap_length(v, elem_fs) {
             style.column_gap = px;
+        }
+    }
+    if let Some((_, v)) = &w.visibility {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "hidden" | "collapse" => style.visibility_hidden = true,
+            "visible" => style.visibility_hidden = false,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.vertical_align {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "top" | "text-top" => style.vertical_align = VerticalAlign::Top,
+            "middle" | "center" => style.vertical_align = VerticalAlign::Middle,
+            "bottom" | "text-bottom" => style.vertical_align = VerticalAlign::Bottom,
+            "baseline" => style.vertical_align = VerticalAlign::Baseline,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.border_collapse {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "collapse" => style.border_collapse = true,
+            "separate" => style.border_collapse = false,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.border_spacing {
+        let parts: Vec<&str> = v.split_ascii_whitespace().collect();
+        if let Some(first) = parts.first() {
+            if let Some(px) = parse_length(first, elem_fs, 16.0, 800.0) {
+                style.border_spacing_h = px.max(0.0);
+                style.border_spacing_v = px.max(0.0);
+            }
+        }
+        if let Some(second) = parts.get(1) {
+            if let Some(px) = parse_length(second, elem_fs, 16.0, 600.0) {
+                style.border_spacing_v = px.max(0.0);
+            }
+        }
+    }
+    if let Some((_, v)) = &w.table_layout {
+        style.table_layout_fixed = v.trim().eq_ignore_ascii_case("fixed");
+    }
+    if let Some((_, v)) = &w.float {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "left" => style.float = Float::Left,
+            "right" => style.float = Float::Right,
+            "none" => style.float = Float::None,
+            _ => {}
+        }
+    }
+    let overflow_hidden = |raw: &str| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "hidden" | "clip" | "scroll" | "auto"
+        )
+    };
+    if let Some((_, v)) = &w.overflow {
+        style.overflow_hidden = overflow_hidden(v);
+    }
+    if let Some((_, v)) = &w.overflow_x {
+        if overflow_hidden(v) {
+            style.overflow_hidden = true;
+        }
+    }
+    if let Some((_, v)) = &w.overflow_y {
+        if overflow_hidden(v) {
+            style.overflow_hidden = true;
+        }
+    }
+    if let Some((_, v)) = &w.border_width {
+        if let Some(px) = parse_border_width_token(v, elem_fs) {
+            style.border_width = px;
+        }
+    }
+    if let Some((_, v)) = &w.border {
+        if let Some(px) = parse_border_shorthand_width(v, elem_fs) {
+            style.border_width = px;
+        }
+    }
+}
+
+fn apply_specified_size(
+    raw: &str,
+    elem_fs: f32,
+    pct_base: f32,
+    px_slot: &mut Option<f32>,
+    pct_slot: &mut Option<f32>,
+) {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        *px_slot = None;
+        *pct_slot = None;
+        return;
+    }
+    if let Some(pct) = parse_percent(trimmed) {
+        *pct_slot = Some(pct);
+        *px_slot = Some((pct * pct_base / 100.0).max(0.0));
+        return;
+    }
+    if let Some(px) = parse_length(trimmed, elem_fs, 16.0, pct_base) {
+        *px_slot = Some(px);
+        *pct_slot = None;
+    }
+}
+
+/// Desktop-oriented media matching. Print rules are ignored; max-width queries
+/// narrower than a typical laptop viewport are treated as non-matching.
+fn media_query_applies(header: &str) -> bool {
+    let h = header.to_ascii_lowercase();
+    if h.contains("print") && !h.contains("screen") {
+        return false;
+    }
+    const VIEWPORT: f32 = 1024.0;
+    if let Some(max_w) = media_feature_px(&h, "max-width") {
+        if max_w + 0.5 < VIEWPORT {
+            return false;
+        }
+    }
+    if let Some(min_w) = media_feature_px(&h, "min-width") {
+        if min_w > VIEWPORT + 0.5 {
+            return false;
+        }
+    }
+    true
+}
+
+fn media_feature_px(header: &str, feature: &str) -> Option<f32> {
+    let idx = header.find(feature)?;
+    let rest = header[idx + feature.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|c| {
+            c.is_ascii_digit() || matches!(*c, '.' | 'p' | 'x' | 'e' | 'm' | 'r')
+        })
+        .collect();
+    parse_length(&token, 16.0, 16.0, VIEWPORT_PCT_BASE)
+}
+
+const VIEWPORT_PCT_BASE: f32 = 1024.0;
+
+fn parse_percent(val: &str) -> Option<f32> {
+    let s = val.trim();
+    let num = s.strip_suffix('%')?;
+    num.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .map(|n| n.max(0.0))
+}
+
+fn parse_border_width_token(val: &str, elem_fs: f32) -> Option<f32> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "thin" => Some(1.0),
+        "medium" => Some(3.0),
+        "thick" => Some(5.0),
+        other => parse_length(other, elem_fs, 16.0, 800.0).map(|px| px.max(0.0)),
+    }
+}
+
+fn parse_border_shorthand_width(val: &str, elem_fs: f32) -> Option<f32> {
+    let lower = val.trim().to_ascii_lowercase();
+    if lower == "none" || lower == "hidden" {
+        return Some(0.0);
+    }
+    for token in lower.split_ascii_whitespace() {
+        if let Some(px) = parse_border_width_token(token, elem_fs) {
+            return Some(px);
+        }
+    }
+    None
+}
+
+fn attr_get<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_html_size(val: &str) -> (Option<f32>, Option<f32>) {
+    let s = val.trim();
+    if s.is_empty() {
+        return (None, None);
+    }
+    if let Some(pct) = parse_percent(s) {
+        return (None, Some(pct));
+    }
+    let num = s.strip_suffix("px").unwrap_or(s).trim();
+    match num.parse::<f32>() {
+        Ok(n) if n.is_finite() && n >= 0.0 => (Some(n), None),
+        _ => (None, None),
+    }
+}
+
+/// HTML presentational attributes used heavily by sites such as Hacker News.
+fn apply_presentational_hints(style: &mut ComputedStyle, tag: &str, attrs: &[(String, String)]) {
+    if let Some(w) = attr_get(attrs, "width") {
+        let (px, pct) = parse_html_size(w);
+        if pct.is_some() || px.is_some() {
+            style.width = px.or_else(|| pct.map(|p| p * 800.0 / 100.0));
+            style.width_pct = pct;
+        }
+    }
+    if let Some(h) = attr_get(attrs, "height") {
+        let (px, pct) = parse_html_size(h);
+        if pct.is_some() || px.is_some() {
+            style.height = px.or_else(|| pct.map(|p| p * 600.0 / 100.0));
+            style.height_pct = pct;
+        }
+    }
+    if let Some(bg) = attr_get(attrs, "bgcolor") {
+        if let Some(c) = parse_color(bg) {
+            style.background = Some(c);
+        }
+    }
+    if let Some(align) = attr_get(attrs, "align") {
+        match align.trim().to_ascii_lowercase().as_str() {
+            "left" => style.text_align = TextAlign::Left,
+            "center" | "middle" => style.text_align = TextAlign::Center,
+            "right" => style.text_align = TextAlign::Right,
+            _ => {}
+        }
+    }
+    if let Some(valign) = attr_get(attrs, "valign") {
+        match valign.trim().to_ascii_lowercase().as_str() {
+            "top" => style.vertical_align = VerticalAlign::Top,
+            "middle" | "center" => style.vertical_align = VerticalAlign::Middle,
+            "bottom" => style.vertical_align = VerticalAlign::Bottom,
+            "baseline" => style.vertical_align = VerticalAlign::Baseline,
+            _ => {}
+        }
+    }
+
+    if tag == "table" {
+        if let Some(sp) = attr_get(attrs, "cellspacing") {
+            if let Ok(n) = sp.trim().parse::<f32>() {
+                if n.is_finite() && n >= 0.0 {
+                    style.border_spacing_h = n;
+                    style.border_spacing_v = n;
+                }
+            }
+        }
+        if let Some(border) = attr_get(attrs, "border") {
+            let n = border.trim().parse::<f32>().unwrap_or(if border.is_empty() { 1.0 } else { 0.0 });
+            if n.is_finite() && n > 0.0 {
+                style.border_width = n;
+            } else {
+                style.border_width = 0.0;
+            }
         }
     }
 }
@@ -1982,6 +2391,21 @@ mod tests {
         let bs = doc.get(b).unwrap().computed().unwrap();
         assert_eq!(bs.display, Display::Flex);
         assert_eq!(bs.background, Some(Color::rgb(238, 238, 238)));
+
+        let mut mobile = parse_html(
+            r#"<html><head><style>
+                #hnmain { min-width: 796px; }
+                @media only screen and (min-width : 300px) and (max-width : 750px) {
+                    #hnmain { width: 100%; }
+                }
+            </style></head><body>
+                <table id="hnmain" width="85%"></table>
+            </body></html>"#,
+        );
+        apply_styles(&mut mobile, &[]);
+        let hn = mobile.query_selector("#hnmain").unwrap();
+        let hs = mobile.get(hn).unwrap().computed().unwrap();
+        assert_eq!(hs.width_pct, Some(85.0), "mobile max-width rules must not override desktop table width");
     }
 
     #[test]
@@ -2022,6 +2446,133 @@ mod tests {
         assert_eq!(
             doc.get(inline).unwrap().computed().unwrap().display,
             Display::InlineFlex
+        );
+    }
+
+    #[test]
+    fn parses_css_table_display_and_presentational_attrs() {
+        let mut doc = parse_html(
+            r##"<html><head><style>
+                .grid { display: table; border-collapse: collapse; border-spacing: 4px 6px;
+                        table-layout: fixed; }
+                .cell { display: table-cell; vertical-align: top; }
+                .gone { visibility: hidden; }
+                .clip { width: 0; height: 0; overflow: hidden; }
+                .side { float: right; }
+            </style></head><body>
+                <table id="hn" width="85%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f6f6ef">
+                  <thead><tr><th align="left">Head</th></tr></thead>
+                  <tbody><tr><td valign="top" width="40">Body</td></tr></tbody>
+                  <tfoot><tr><td>Foot</td></tr></tfoot>
+                  <caption>Cap</caption>
+                </table>
+                <div class="grid"><div class="cell">X</div></div>
+                <div class="gone">HiddenVis</div>
+                <div class="clip">Clip</div>
+                <div class="side">Side</div>
+                <table border="1"><tr><td>B</td></tr></table>
+            </body></html>"##,
+        );
+        apply_styles(&mut doc, &[]);
+
+        let table = doc.query_selector("#hn").unwrap();
+        let ts = doc.get(table).unwrap().computed().unwrap();
+        assert_eq!(ts.display, Display::Table);
+        assert_eq!(ts.width_pct, Some(85.0));
+        assert_eq!(ts.border_spacing_h, 0.0);
+        assert_eq!(ts.border_spacing_v, 0.0);
+        assert_eq!(ts.background, Some(Color::rgb(0xf6, 0xf6, 0xef)));
+        assert_eq!(ts.border_width, 0.0);
+
+        assert_eq!(
+            doc.get(doc.query_selector("thead").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .display,
+            Display::TableHeaderGroup
+        );
+        assert_eq!(
+            doc.get(doc.query_selector("tbody").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .display,
+            Display::TableRowGroup
+        );
+        assert_eq!(
+            doc.get(doc.query_selector("tfoot").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .display,
+            Display::TableFooterGroup
+        );
+        assert_eq!(
+            doc.get(doc.query_selector("tr").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .display,
+            Display::TableRow
+        );
+        let th = doc.query_selector("th").unwrap();
+        let ths = doc.get(th).unwrap().computed().unwrap();
+        assert_eq!(ths.display, Display::TableCell);
+        assert!(ths.bold);
+        assert_eq!(ths.text_align, TextAlign::Left);
+        let td = doc.query_selector("td").unwrap();
+        let tds = doc.get(td).unwrap().computed().unwrap();
+        assert_eq!(tds.display, Display::TableCell);
+        assert_eq!(tds.vertical_align, VerticalAlign::Top);
+        assert_eq!(tds.width, Some(40.0));
+        assert_eq!(
+            doc.get(doc.query_selector("caption").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .display,
+            Display::TableCaption
+        );
+
+        let grid = doc.query_selector(".grid").unwrap();
+        let gs = doc.get(grid).unwrap().computed().unwrap();
+        assert_eq!(gs.display, Display::Table);
+        assert!(gs.border_collapse);
+        assert_eq!(gs.border_spacing_h, 4.0);
+        assert_eq!(gs.border_spacing_v, 6.0);
+        assert!(gs.table_layout_fixed);
+        assert_eq!(
+            doc.get(doc.query_selector(".cell").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .display,
+            Display::TableCell
+        );
+        assert!(
+            doc.get(doc.query_selector(".gone").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .visibility_hidden
+        );
+        let clip = doc.get(doc.query_selector(".clip").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(clip.width, Some(0.0));
+        assert_eq!(clip.height, Some(0.0));
+        assert!(clip.overflow_hidden);
+        assert_eq!(
+            doc.get(doc.query_selector(".side").unwrap())
+                .unwrap()
+                .computed()
+                .unwrap()
+                .float,
+            Float::Right
+        );
+        let bordered = doc.query_selector_all("table")[1];
+        assert_eq!(
+            doc.get(bordered).unwrap().computed().unwrap().border_width,
+            1.0
         );
     }
 }
