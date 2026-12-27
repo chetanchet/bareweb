@@ -466,3 +466,31 @@ fn utilities_btoa_atob_url_and_search_params() {
     assert!(res.contains(r#""ua":"BareWeb/0.1""#), "got: {res}");
     assert!(res.contains(r#""dnt":"1""#), "got: {res}");
 }
+
+#[test]
+fn precompiled_bootstrap_supports_dom_and_reset() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html("<html><body><p id='x'>one</p></body></html>");
+    let mut client = make_client(false);
+    let first = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/",
+            "document.getElementById('x').textContent",
+        )
+        .expect("eval after bytecode bootstrap");
+    assert_eq!(first, "one");
+
+    rt.reset().expect("reset realm");
+    let mut doc2 = parse_html("<html><body><p id='x'>two</p></body></html>");
+    let second = rt
+        .eval(
+            &mut doc2,
+            &mut client,
+            "https://example.com/",
+            "document.getElementById('x').textContent",
+        )
+        .expect("eval after reset");
+    assert_eq!(second, "two");
+}

@@ -7,6 +7,8 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let vendor_dir = manifest_dir.join("../../vendor/quickjs-ng");
     let shim_c = manifest_dir.join("c/shim.c");
+    let bootstrap_compiler_c = manifest_dir.join("c/compile_bootstrap.c");
+    let bootstrap_js = manifest_dir.join("src/bootstrap.js");
 
     let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
@@ -14,6 +16,8 @@ fn main() {
     let qjs_sources = ["quickjs.c", "libregexp.c", "libunicode.c", "dtoa.c"];
 
     println!("cargo:rerun-if-changed={}", shim_c.display());
+    println!("cargo:rerun-if-changed={}", bootstrap_compiler_c.display());
+    println!("cargo:rerun-if-changed={}", bootstrap_js.display());
     println!(
         "cargo:rerun-if-changed={}",
         vendor_dir.join("quickjs.h").display()
@@ -50,6 +54,34 @@ fn main() {
     println!("cargo:rustc-link-lib=static=bareweb_qjs");
     println!("cargo:rustc-link-lib=m");
     println!("cargo:rustc-link-lib=pthread");
+
+    let helper = out_dir.join("compile_bootstrap");
+    let mut helper_cmd = Command::new(&cc);
+    helper_cmd
+        .arg("-O2")
+        .arg("-D_GNU_SOURCE")
+        .arg("-I")
+        .arg(&vendor_dir)
+        .arg(&bootstrap_compiler_c)
+        .arg(&archive)
+        .arg("-lm")
+        .arg("-lpthread")
+        .arg("-o")
+        .arg(&helper);
+    let helper_out = helper_cmd.output().expect("failed to compile bootstrap helper");
+    if !helper_out.status.success() {
+        panic!(
+            "compile_bootstrap helper failed:\n{}",
+            String::from_utf8_lossy(&helper_out.stderr)
+        );
+    }
+    let bc_path = out_dir.join("bootstrap.bc");
+    let status = Command::new(&helper)
+        .arg(&bootstrap_js)
+        .arg(&bc_path)
+        .status()
+        .expect("failed to run compile_bootstrap");
+    assert!(status.success(), "failed to compile bootstrap.js to bytecode");
 }
 
 fn is_up_to_date(src: &Path, obj: &Path) -> bool {

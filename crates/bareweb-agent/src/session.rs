@@ -353,6 +353,7 @@ pub struct BrowserSession {
     pub fetch_stylesheets: bool,
     pub stylesheets_loaded: usize,
     pub stylesheets_skipped: usize,
+    stylesheet_cache: std::collections::HashMap<String, String>,
 }
 
 impl BrowserSession {
@@ -386,6 +387,7 @@ impl BrowserSession {
             fetch_stylesheets,
             stylesheets_loaded: 0,
             stylesheets_skipped: 0,
+            stylesheet_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -558,17 +560,33 @@ impl BrowserSession {
         Ok(())
     }
 
+    /// Compute layout on demand. Extraction-only navigations skip this work.
+    pub fn ensure_layout(&mut self) -> Result<&LayoutResult, AgentError> {
+        if self.layout.is_none() {
+            let doc = self.doc.clone().ok_or(AgentError::NoDocument)?;
+            let base = self.effective_base_url();
+            self.layout = Some(self.layout_with_images(
+                &doc,
+                self.viewport.0,
+                self.viewport.1,
+                &base,
+            ));
+        }
+        self.layout.as_ref().ok_or(AgentError::NoDocument)
+    }
+
     /// Render the current page layout to a `.png` or `.ppm` file.
-    pub fn render_screenshot(&self, path: &str) -> Result<usize, AgentError> {
+    pub fn render_screenshot(&mut self, path: &str) -> Result<usize, AgentError> {
         self.render_screenshot_with_chrome(path, false)
     }
 
     /// Render the current page layout to PNG or PPM bytes.
     pub fn render_screenshot_bytes(
-        &self,
+        &mut self,
         format: &str,
         with_chrome: bool,
     ) -> Result<Vec<u8>, AgentError> {
+        self.ensure_layout()?;
         let layout = self.layout.as_ref().ok_or(AgentError::NoDocument)?;
         let bg = bareweb_dom::Color {
             r: 255,
@@ -603,7 +621,7 @@ impl BrowserSession {
 
     /// Render the current page layout to a `.png` or `.ppm` file, optionally with a browser chrome bar.
     pub fn render_screenshot_with_chrome(
-        &self,
+        &mut self,
         path: &str,
         with_chrome: bool,
     ) -> Result<usize, AgentError> {
@@ -896,14 +914,14 @@ impl BrowserSession {
         push_history: bool,
     ) -> Result<&PageSnapshot, AgentError> {
         let html = decode_response_html(&resp);
-        let preliminary_doc = parse_html(&html);
-        let base_url = preliminary_doc
+        let doc = parse_html(&html);
+        let base_url = doc
             .base_url()
             .map(|b| resolve_url(&resp.url, &b))
             .unwrap_or_else(|| resp.url.clone());
 
         let (stylesheets, css_skipped_count) = if self.fetch_stylesheets {
-            self.fetch_external_stylesheets(&preliminary_doc, &base_url)
+            self.fetch_external_stylesheets(&doc, &base_url)
         } else {
             (Vec::new(), 0)
         };
@@ -932,13 +950,17 @@ impl BrowserSession {
             self.history_idx = Some(0);
         }
 
-        self.apply_entry(&entry);
+        self.apply_parsed(doc, &entry);
         self.snapshot.as_ref().ok_or(AgentError::NoDocument)
     }
 
     fn apply_entry(&mut self, entry: &HistoryEntry) {
         let html = decode_entry_html(&entry.body, &entry.content_type);
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
+        self.apply_parsed(doc, entry);
+    }
+
+    fn apply_parsed(&mut self, mut doc: Document, entry: &HistoryEntry) {
         let css_refs: Vec<&str> = entry.stylesheets.iter().map(|s| s.as_str()).collect();
         apply_styles(&mut doc, &css_refs);
 
@@ -959,7 +981,6 @@ impl BrowserSession {
             .map(|b| resolve_url(&entry.url, &b))
             .unwrap_or_else(|| entry.url.clone());
         let snapshot = build_snapshot(&doc, &effective_base);
-        let layout = self.layout_with_images(&doc, self.viewport.0, self.viewport.1, &effective_base);
 
         self.current_url = entry.url.clone();
         self.current_status = entry.status;
@@ -969,7 +990,8 @@ impl BrowserSession {
         self.stylesheets_skipped = entry.css_skipped_count;
         self.doc = Some(doc);
         self.snapshot = Some(snapshot);
-        self.layout = Some(layout);
+        // Layout is deferred until a screenshot, hit-test, or viewport paint needs it.
+        self.layout = None;
     }
 
     fn layout_with_images(
@@ -1050,9 +1072,15 @@ impl BrowserSession {
                 continue;
             }
             let resolved = resolve_url(base_url, href);
+            if let Some(cached) = self.stylesheet_cache.get(&resolved) {
+                sheets.push(cached.clone());
+                continue;
+            }
             match self.client.fetch_subresource(&resolved, Some(base_url)) {
                 Ok(resp) if (200..300).contains(&resp.status) && resp.body.len() <= MAX_STYLESHEET_BYTES => {
-                    sheets.push(resp.text());
+                    let text = resp.text();
+                    self.stylesheet_cache.insert(resolved, text.clone());
+                    sheets.push(text);
                 }
                 _ => {
                     skipped += 1;
@@ -1075,14 +1103,7 @@ impl BrowserSession {
             apply_styles(doc, &css_refs);
             self.snapshot = Some(build_snapshot(doc, &base_url));
         }
-        if let Some(doc) = self.doc.clone() {
-            self.layout = Some(self.layout_with_images(
-                &doc,
-                self.viewport.0,
-                self.viewport.1,
-                &base_url,
-            ));
-        }
+        self.layout = None;
     }
 
     fn find_enclosing_form(doc: &Document, start: NodeId) -> Option<NodeId> {

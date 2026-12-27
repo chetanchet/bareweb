@@ -57,21 +57,26 @@ fn run() -> Result<(), String> {
             println!("bareweb {}", VERSION);
             Ok(())
         }
-        Mode::Dump { format, url } => {
-            let mut session = build_session(&cfg.options)?;
-            let nav_res = session.navigate(&url);
-            if let Err(e) = nav_res {
+        Mode::Dump { format, urls } => {
+            if urls.len() == 1 {
+                let mut session = build_session(&cfg.options)?;
+                let url = &urls[0];
+                let nav_res = session.navigate(url);
+                if let Err(e) = nav_res {
+                    if cfg.options.show_stats {
+                        eprint!("{}", format_stats(&session));
+                    }
+                    return Err(format!("failed to load '{}': {}", url, e));
+                }
+                let out = format_dump(&mut session, format)?;
+                print!("{}", out);
                 if cfg.options.show_stats {
                     eprint!("{}", format_stats(&session));
                 }
-                return Err(format!("failed to load '{}': {}", url, e));
+                Ok(())
+            } else {
+                dump_batch(&cfg.options, format, &urls)
             }
-            let out = format_dump(&mut session, format)?;
-            print!("{}", out);
-            if cfg.options.show_stats {
-                eprint!("{}", format_stats(&session));
-            }
-            Ok(())
         }
         Mode::Screenshot { out_path, url } => {
             let mut session = build_session(&cfg.options)?;
@@ -82,7 +87,7 @@ fn run() -> Result<(), String> {
                 }
                 return Err(format!("failed to load '{}': {}", url, e));
             }
-            save_screenshot_with_chrome(&session, &out_path)?;
+            save_screenshot_with_chrome(&mut session, &out_path)?;
             if cfg.options.show_stats {
                 eprint!("{}", format_stats(&session));
             }
@@ -113,6 +118,71 @@ fn run() -> Result<(), String> {
             run_interactive(&mut session, url.as_deref(), gui)
         }
     }
+}
+
+fn dump_batch(opts: &Options, format: args::DumpFormat, urls: &[String]) -> Result<(), String> {
+    let jobs = opts.jobs.max(1).min(urls.len());
+    if jobs == 1 {
+        let mut session = build_session(opts)?;
+        for url in urls {
+            session
+                .navigate(url)
+                .map_err(|e| format!("failed to load '{}': {}", url, e))?;
+            let out = format_dump(&mut session, format)?;
+            print!("{}", out);
+        }
+        if opts.show_stats {
+            eprint!("{}", format_stats(&session));
+        }
+        return Ok(());
+    }
+
+    let mut outputs: Vec<Option<Result<String, String>>> = (0..urls.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let chunk = (urls.len() + jobs - 1) / jobs;
+        let mut handles = Vec::new();
+        for worker in 0..jobs {
+            let start = worker * chunk;
+            if start >= urls.len() {
+                break;
+            }
+            let end = (start + chunk).min(urls.len());
+            let slice = &urls[start..end];
+            let opts = opts.clone();
+            handles.push(scope.spawn(move || {
+                let mut session = build_session(&opts)?;
+                let mut local = Vec::with_capacity(slice.len());
+                for url in slice {
+                    session
+                        .navigate(url)
+                        .map_err(|e| format!("failed to load '{}': {}", url, e))?;
+                    local.push(format_dump(&mut session, format)?);
+                }
+                Ok::<_, String>((start, local))
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok((start, local))) => {
+                    for (offset, item) in local.into_iter().enumerate() {
+                        outputs[start + offset] = Some(Ok(item));
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("batch worker panicked".to_string()),
+            }
+        }
+        Ok(())
+    })?;
+
+    for item in outputs {
+        match item {
+            Some(Ok(out)) => print!("{}", out),
+            Some(Err(e)) => return Err(e),
+            None => return Err("batch worker produced no output".to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn main() {

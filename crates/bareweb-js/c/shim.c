@@ -332,8 +332,20 @@ bw_jsval bw_new_c_function_magic(
     return bw_pack(fn);
 }
 
+bw_jsval bw_eval_compiled(JSContext *ctx, const uint8_t *buf, size_t buf_len) {
+    JSValue obj = JS_ReadObject(ctx, buf, buf_len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(obj)) {
+        return bw_pack(obj);
+    }
+    return bw_pack(JS_EvalFunction(ctx, obj));
+}
+
 int bw_eval_flag_global(void) {
     return JS_EVAL_TYPE_GLOBAL;
+}
+
+int bw_eval_flag_compile_only(void) {
+    return JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY;
 }
 
 int bw_eval_flag_module(void) {

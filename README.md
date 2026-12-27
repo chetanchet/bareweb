@@ -66,7 +66,7 @@ cargo test --workspace --features visual
 
 `--features visual` still uses **zero crates.io crates**; it links those system libraries only when the feature is enabled. If no usable system font is found, layout and painting fall back to the bitmap font. Image fetch/decode failures fall back to `[img: alt]`.
 
-Binary output: `target/release/bareweb` (built with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+Binary output: `target/release/bareweb` (built with `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`). Head-to-head numbers against Blood Browser are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ---
 
@@ -103,6 +103,7 @@ Interactive commands:
 ```bash
 bareweb --headless --dump text https://example.org
 bareweb --headless --dump markdown https://example.org
+bareweb --headless --dump markdown -j 4 https://example.org/a https://example.org/b
 bareweb --headless --dump agent https://example.org --stats
 bareweb --headless --dump json https://example.org
 bareweb --headless --dump links file:///path/to/page.html
@@ -262,6 +263,7 @@ Use `--profile compat` when the client needs sandboxed JavaScript by default.
 | `--js-mem <mb>` | `16` | QuickJS-ng heap memory limit in MB |
 | `--js-timeout <ms>` | `200` | QuickJS-ng per-turn execution timeout in ms |
 | `--viewport <WxH>` | `1024x768` | Layout viewport dimensions |
+| `-j, --jobs <N>` | `1` | Parallel workers for multi-URL `--dump` (1..=64) |
 | `--timeout <secs>` | `15` | Network timeout in seconds |
 | `--max-bytes <n>` | `8388608` | Maximum response body size in bytes |
 | `--stats` | off | Print security/privacy & RSS memory stats to stderr |
@@ -273,16 +275,16 @@ Use `--profile compat` when the client needs sandboxed JavaScript by default.
 
 ## Verified Metrics
 
-Measured on `x86_64-unknown-linux-gnu` with `rustc 1.83.0` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`):
+Measured on `x86_64-unknown-linux-gnu` with `rustc 1.83.0` (`opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`). Full head-to-head methodology is in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 | Metric | Value |
 |---|---|
 | External Cargo dependencies | **0** (all 6 crates pure `std` Rust + vendored MIT QuickJS-ng `v0.18.0` core) |
-| Stripped release binary (`cargo build --release`) | **2.0 MB** (2,103,760 bytes); default build does not link FreeType/Fontconfig/libpng/libjpeg |
-| Stripped visual release binary (`cargo build --release --features visual`) | **2.0 MB** (2,116,048 bytes); additionally links `libfreetype`, `libfontconfig`, `libpng16`, `libjpeg` |
+| Stripped release binary (`cargo build --release`) | **2.48 MB** (2,480,680 bytes); default build does not link FreeType/Fontconfig/libpng/libjpeg |
+| Stripped visual release binary (`cargo build --release --features visual`) | **2.51 MB** (2,505,256 bytes); additionally links `libfreetype`, `libfontconfig`, `libpng16`, `libjpeg` |
 | Headless RSS memory (`privacy`, JS OFF, `tests/fixtures/calculator.html`) | **4,680 KB** (~4.6 MB) |
 | Headless RSS memory (`--profile compat`, JS ON, `tests/fixtures/calculator.html`) | **6,620 KB** (~6.5 MB; QuickJS heap: `299,544` bytes) |
-| Unit tests (`cargo test --workspace`) | **100 passed, 0 failed** (`bareweb-dom`: 20, `bareweb-net`: 20, `bareweb-cli`: 15, `bareweb-layout`: 15, `bareweb-js`: 10, `bareweb-agent`: 20) |
-| Unit tests (`cargo test --workspace --features visual`) | **103 passed, 0 failed** (default suite plus visual font and PNG/JPEG blit coverage) |
+| Unit tests (`cargo test --workspace`) | **103 passed, 0 failed** (`bareweb-dom`: 20, `bareweb-net`: 21, `bareweb-cli`: 16, `bareweb-layout`: 15, `bareweb-js`: 11, `bareweb-agent`: 20) |
+| Unit tests (`cargo test --workspace --features visual`) | **106 passed, 0 failed** (default suite plus visual font and PNG/JPEG blit coverage) |
 | Compiler warnings | **0** (Rust + `c/shim.c` / visual `c/visual.c` `-Wall -Wextra -Werror`) |
 | Linked shared libraries (default) | `libm.so.6`, `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`, `libgcc_s.so.1`, `libc.so.6` |

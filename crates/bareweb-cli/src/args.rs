@@ -55,7 +55,7 @@ pub enum Mode {
     Help,
     Version,
     Interactive { url: Option<String>, gui: bool },
-    Dump { format: DumpFormat, url: String },
+    Dump { format: DumpFormat, urls: Vec<String> },
     Screenshot { out_path: String, url: String },
     Agent,
     Serve { addr: String, token: Option<String> },
@@ -79,6 +79,7 @@ pub struct Options {
     pub enable_js: bool,
     pub js_mem_mb: usize,
     pub js_timeout_ms: u64,
+    pub jobs: usize,
 }
 
 impl Default for Options {
@@ -106,6 +107,7 @@ impl Options {
             enable_js: profile.default_enable_js(),
             js_mem_mb: DEFAULT_JS_MEM_MB,
             js_timeout_ms: DEFAULT_JS_TIMEOUT_MS,
+            jobs: 1,
         }
     }
 }
@@ -114,6 +116,15 @@ impl Options {
 pub struct CliConfig {
     pub mode: Mode,
     pub options: Options,
+}
+
+fn looks_like_url(s: &str) -> bool {
+    s.contains("://")
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("data:")
+        || s.contains('.')
 }
 
 pub fn parse_viewport(spec: &str) -> Result<(u32, u32), String> {
@@ -189,6 +200,19 @@ where
             "--no-css" => opts.fetch_css = false,
             "--js" => js_override = Some(true),
             "--no-js" => js_override = Some(false),
+            "-j" | "--jobs" | "--concurrency" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "-j/--jobs requires a concurrency count".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid -j/--jobs value '{}'", val))?;
+                if n == 0 || n > 64 {
+                    return Err("-j/--jobs must be between 1 and 64".to_string());
+                }
+                opts.jobs = n;
+                i += 1;
+            }
             "--profile" => {
                 let val = args
                     .get(i + 1)
@@ -210,9 +234,14 @@ where
                             "invalid --dump format '{}': expected text|markdown|json|agent|links",
                             next
                         ));
-                    } else {
+                    } else if looks_like_url(next) {
                         // Treat `--dump <url>` as `--dump text <url>`
                         dump_format = Some(DumpFormat::Text);
+                    } else {
+                        return Err(format!(
+                            "invalid --dump format '{}': expected text|markdown|json|agent|links",
+                            next
+                        ));
                     }
                 } else {
                     dump_format = Some(DumpFormat::Text);
@@ -369,6 +398,15 @@ where
                                 format!("invalid --profile '{}': expected privacy|compat", v)
                             })?;
                         }
+                        "-j" | "--jobs" | "--concurrency" => {
+                            let n: usize = v
+                                .parse()
+                                .map_err(|_| format!("invalid -j/--jobs value '{}'", v))?;
+                            if n == 0 || n > 64 {
+                                return Err("-j/--jobs must be between 1 and 64".to_string());
+                            }
+                            opts.jobs = n;
+                        }
                         _ => return Err(format!("unknown flag '{}'", k)),
                     }
                 } else {
@@ -419,13 +457,13 @@ where
         opts.headless = true;
         Mode::Mcp
     } else if let Some(format) = dump_format {
-        if positional.len() != 1 {
-            return Err("--dump requires exactly one <url> argument".to_string());
+        if positional.is_empty() {
+            return Err("--dump requires at least one <url> argument".to_string());
         }
         opts.headless = true;
         Mode::Dump {
             format,
-            url: positional.remove(0),
+            urls: positional,
         }
     } else if let Some(out_path) = screenshot_path {
         if positional.len() != 1 {
@@ -482,7 +520,8 @@ bareweb - minimal, zero-Google, privacy-first browser & AI-agent engine
 
 USAGE:
   bareweb [OPTIONS] [url]
-  bareweb --headless --dump [text|markdown|json|agent|links] <url> [OPTIONS]
+  bareweb --headless --dump [text|markdown|json|agent|links] <url> [url...] [OPTIONS]
+  bareweb --headless --dump markdown -j 4 <url> [url...] [OPTIONS]
   bareweb --headless --screenshot <out.png|out.ppm> <url> [OPTIONS]
   bareweb --headless --agent [OPTIONS]
   bareweb --headless --serve <addr> [--token <tok>] [OPTIONS]
@@ -492,7 +531,8 @@ MODES:
   <url>                    Interactive terminal browser (single-key TTY or line prompt)
   --gui                    Request graphical preview (pure-terminal build prints note & renders)
   --headless               Run without interactive UI (implied by headless modes below)
-  --dump [FORMAT] <url>    Fetch URL and print text|markdown|json|agent|links to stdout
+  --dump [FORMAT] <url>... Fetch one or more URLs and print text|markdown|json|agent|links
+  -j, --jobs <N>           Parallel page workers for multi-URL --dump (1..=64, default 1)
   --screenshot <path> <url> Render page with chrome bar to .png or .ppm
                            Default build: 8x16 bitmap font and [img: alt] placeholders
                            --features visual build: system fonts + decoded PNG/JPEG images
@@ -553,7 +593,7 @@ mod tests {
             cfg.mode,
             Mode::Dump {
                 format: DumpFormat::Markdown,
-                url: "https://example.com".to_string()
+                urls: vec!["https://example.com".to_string()]
             }
         );
         assert!(cfg.options.headless);
@@ -569,7 +609,7 @@ mod tests {
             cfg.mode,
             Mode::Dump {
                 format: DumpFormat::Text,
-                url: "https://example.com".to_string()
+                urls: vec!["https://example.com".to_string()]
             }
         );
     }
@@ -778,5 +818,33 @@ mod tests {
         assert!(parse_args(["mcp", "https://example.com"]).is_err());
         assert!(parse_args(["mcp", "--agent"]).is_err());
         assert!(parse_args(["--headless", "mcp", "--dump", "text", "https://x"]).is_err());
+    }
+
+    #[test]
+    fn parse_batch_dump_jobs_and_multiple_urls() {
+        let cfg = parse_args([
+            "--headless",
+            "--dump",
+            "markdown",
+            "-j",
+            "4",
+            "http://127.0.0.1/a",
+            "http://127.0.0.1/b",
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.mode,
+            Mode::Dump {
+                format: DumpFormat::Markdown,
+                urls: vec![
+                    "http://127.0.0.1/a".to_string(),
+                    "http://127.0.0.1/b".to_string()
+                ]
+            }
+        );
+        assert_eq!(cfg.options.jobs, 4);
+        assert!(parse_args(["--dump", "text", "-j", "0", "https://x"]).is_err());
+        assert!(parse_args(["--dump", "markdown"]).is_err());
+        assert!(usage_text().contains("-j, --jobs"));
     }
 }

@@ -2,6 +2,7 @@
 //! Compiled only with `--features visual`; links system FreeType, Fontconfig,
 //! libpng, and libjpeg. Falls back to the built-in bitmap font when needed.
 
+use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_uchar, c_void};
 use std::sync::{Mutex, OnceLock};
 
@@ -59,6 +60,19 @@ fn font_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WidthKey {
+    text: String,
+    size_tenths: u32,
+    bold: bool,
+    family: u8,
+}
+
+fn width_cache() -> &'static Mutex<HashMap<WidthKey, i32>> {
+    static CACHE: OnceLock<Mutex<HashMap<WidthKey, i32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn family_code(family: FontFamily) -> c_int {
     match family {
         FontFamily::SansSerif => 0,
@@ -103,8 +117,26 @@ pub fn text_width(text: &str, spec: FontSpec) -> Option<i32> {
     if !fonts_available() {
         return None;
     }
+    let key = WidthKey {
+        text: text.to_string(),
+        size_tenths: (spec.font_size.max(1.0) * 10.0).round() as u32,
+        bold: spec.bold,
+        family: family_code(spec.family) as u8,
+    };
+    if let Ok(cache) = width_cache().lock() {
+        if let Some(&w) = cache.get(&key) {
+            return Some(w);
+        }
+    }
     let _guard = font_lock();
-    text_width_unlocked(text, spec)
+    let w = text_width_unlocked(text, spec)?;
+    if let Ok(mut cache) = width_cache().lock() {
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(key, w);
+    }
+    Some(w)
 }
 
 fn line_height_unlocked(spec: FontSpec) -> Option<i32> {
@@ -152,30 +184,12 @@ extern "C" fn blit_glyph(
     }
     let state = unsafe { &mut *(user as *mut GlyphBlit) };
     let fb = unsafe { &mut *state.fb };
-    let pitch = pitch.unsigned_abs() as usize;
-    for row in 0..h {
-        let row_ptr = unsafe { coverage.add(row as usize * pitch) };
-        for col in 0..w {
-            let cov = unsafe { *row_ptr.add(col as usize) };
-            if cov == 0 {
-                continue;
-            }
-            let alpha = ((state.color.a as u16 * cov as u16) / 255) as u8;
-            if alpha == 0 {
-                continue;
-            }
-            fb.set_pixel(
-                x + col,
-                y + row,
-                Color {
-                    r: state.color.r,
-                    g: state.color.g,
-                    b: state.color.b,
-                    a: alpha,
-                },
-            );
-        }
-    }
+    let pitch_u = pitch.unsigned_abs() as usize;
+    let rows = h as usize;
+    let cols = w as usize;
+    let needed = rows.saturating_sub(1).saturating_mul(pitch_u).saturating_add(cols);
+    let slice = unsafe { std::slice::from_raw_parts(coverage, needed.max(1)) };
+    fb.blit_coverage(x, y, w, h, pitch_u, slice, state.color);
 }
 
 pub fn draw_text(

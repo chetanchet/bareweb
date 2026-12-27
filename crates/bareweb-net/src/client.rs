@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,10 +39,26 @@ impl Response {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ConnKey {
+    tls: bool,
+    host: String,
+    port: u16,
+}
+
+struct PooledConn {
+    key: ConnKey,
+    reader: BufReader<Box<dyn ReadWrite>>,
+}
+
 pub struct HttpClient {
     pub policy: PrivacyPolicy,
     pub cookies: CookieJar,
     pub stats: PrivacyStats,
+    pool: Option<PooledConn>,
+    dns_cache: HashMap<String, Vec<SocketAddr>>,
+    /// Number of TCP/TLS handshakes performed by this client (for tests and diagnostics).
+    pub connections_opened: usize,
 }
 
 impl HttpClient {
@@ -49,6 +67,9 @@ impl HttpClient {
             policy,
             cookies: CookieJar::new(),
             stats: PrivacyStats::default(),
+            pool: None,
+            dns_cache: HashMap::new(),
+            connections_opened: 0,
         }
     }
 
@@ -353,7 +374,7 @@ impl HttpClient {
 
     #[allow(clippy::too_many_arguments)]
     fn send_http_once(
-        &self,
+        &mut self,
         method: &str,
         url: &Url,
         is_tls: bool,
@@ -363,49 +384,15 @@ impl HttpClient {
         referer_header: Option<&str>,
     ) -> Result<RawResponse> {
         let timeout = Duration::from_secs(self.policy.timeout_secs.max(1));
-        let addr_str = url.connect_addr();
-        let addrs: Vec<_> = addr_str
-            .to_socket_addrs()
-            .map_err(|e| NetError::Io(io::Error::new(e.kind(), format!("DNS resolve '{}': {}", addr_str, e))))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(NetError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no addresses resolved for '{}'", addr_str),
-            )));
-        }
-
-        let mut last_err = None;
-        let mut connected = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(s) => {
-                    connected = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let stream = connected.ok_or_else(|| {
-            NetError::Io(last_err.unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::ConnectionRefused, "connection failed")
-            }))
-        })?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        let _ = stream.set_nodelay(true);
-
-        let mut io_stream: Box<dyn ReadWrite> = if is_tls {
-            let tls_stream = tls::connect(stream, &url.host)?;
-            Box::new(tls_stream)
-        } else {
-            Box::new(stream)
+        let key = ConnKey {
+            tls: is_tls,
+            host: url.host.clone(),
+            port: url.effective_port(),
         };
 
-        // Build HTTP/1.1 request.
         let mut req = String::with_capacity(256);
         req.push_str(&format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.5\r\nAccept-Encoding: {}\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.5\r\nAccept-Encoding: {}\r\nConnection: keep-alive\r\n",
             method,
             url.request_target(),
             url.host_header(),
@@ -446,21 +433,211 @@ impl HttpClient {
         }
         req.push_str("\r\n");
 
-        io_stream.write_all(req.as_bytes())?;
-        if let Some(b) = body {
-            io_stream.write_all(b)?;
-        }
-        io_stream.flush()?;
+        let mut last_err: Option<NetError> = None;
+        for attempt in 0..2 {
+            let reused = self.pool.as_ref().map(|p| p.key == key).unwrap_or(false);
+            if !reused {
+                self.pool = None;
+                match self.open_connection(url, is_tls, timeout, &key) {
+                    Ok(conn) => self.pool = Some(conn),
+                    Err(e) => return Err(e),
+                }
+            }
 
-        read_http_response(io_stream, method == "HEAD", self.policy.max_response_bytes)
+            let write_result = {
+                let conn = self.pool.as_mut().expect("pooled connection");
+                let stream = conn.reader.get_mut();
+                stream
+                    .write_all(req.as_bytes())
+                    .and_then(|_| {
+                        if let Some(b) = body {
+                            stream.write_all(b)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .and_then(|_| stream.flush())
+            };
+
+            if let Err(e) = write_result {
+                self.pool = None;
+                last_err = Some(e.into());
+                if attempt == 0 {
+                    continue;
+                }
+                break;
+            }
+
+            let read_result = {
+                let conn = self.pool.as_mut().expect("pooled connection");
+                read_http_response(&mut conn.reader, method == "HEAD", self.policy.max_response_bytes)
+            };
+
+            match read_result {
+                Ok(resp) => {
+                    if !response_keeps_alive(&resp) {
+                        self.pool = None;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    self.pool = None;
+                    last_err = Some(e);
+                    if attempt == 0 && reused {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| NetError::Http("HTTP request failed".into())))
     }
+
+    fn open_connection(
+        &mut self,
+        url: &Url,
+        is_tls: bool,
+        timeout: Duration,
+        key: &ConnKey,
+    ) -> Result<PooledConn> {
+        let addr_str = url.connect_addr();
+        let addrs = if let Some(cached) = self.dns_cache.get(&addr_str) {
+            cached.clone()
+        } else {
+            let resolved: Vec<SocketAddr> = addr_str
+                .to_socket_addrs()
+                .map_err(|e| {
+                    NetError::Io(io::Error::new(
+                        e.kind(),
+                        format!("DNS resolve '{}': {}", addr_str, e),
+                    ))
+                })?
+                .collect();
+            if resolved.is_empty() {
+                return Err(NetError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no addresses resolved for '{}'", addr_str),
+                )));
+            }
+            self.dns_cache.insert(addr_str.clone(), resolved.clone());
+            resolved
+        };
+
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let stream = connected.ok_or_else(|| {
+            NetError::Io(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::ConnectionRefused, "connection failed")
+            }))
+        })?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let _ = stream.set_nodelay(true);
+        let fd = stream.as_raw_fd();
+        set_tcp_quickack(fd);
+
+        let raw: Box<dyn ReadWrite> = if is_tls {
+            Box::new(tls::connect(stream, &url.host)?)
+        } else {
+            Box::new(stream)
+        };
+        let io_stream: Box<dyn ReadWrite> = Box::new(QuickAckStream { inner: raw, fd });
+        self.connections_opened += 1;
+        Ok(PooledConn {
+            key: key.clone(),
+            reader: BufReader::with_capacity(16 * 1024, io_stream),
+        })
+    }
+}
+
+fn response_keeps_alive(resp: &RawResponse) -> bool {
+    if let Some(conn) = resp.header("connection") {
+        let lower = conn.to_ascii_lowercase();
+        if lower.split(',').any(|t| t.trim() == "close") {
+            return false;
+        }
+        if lower.split(',').any(|t| t.trim() == "keep-alive") {
+            return true;
+        }
+    }
+    // HTTP/1.1 defaults to keep-alive; HTTP/1.0 defaults to close.
+    resp.http11
 }
 
 pub(crate) trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
+/// Linux delayed-ACK can stall HTTP/1.1 keep-alive by ~40 ms per request.
+/// Re-arm TCP_QUICKACK after every read so the peer is acknowledged immediately.
+struct QuickAckStream {
+    inner: Box<dyn ReadWrite>,
+    fd: i32,
+}
+
+impl Read for QuickAckStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        set_tcp_quickack(self.fd);
+        Ok(n)
+    }
+}
+
+impl Write for QuickAckStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn set_tcp_quickack(fd: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        const IPPROTO_TCP: i32 = 6;
+        const TCP_QUICKACK: i32 = 12;
+        let one: i32 = 1;
+        unsafe {
+            let _ = libc_setsockopt(
+                fd,
+                IPPROTO_TCP,
+                TCP_QUICKACK,
+                &one as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+    }
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    #[link_name = "setsockopt"]
+    fn libc_setsockopt(
+        fd: i32,
+        level: i32,
+        optname: i32,
+        optval: *const std::ffi::c_void,
+        optlen: u32,
+    ) -> i32;
+}
+
 struct RawResponse {
     status: u16,
+    http11: bool,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -475,21 +652,20 @@ impl RawResponse {
     }
 }
 
-fn read_http_response(
-    stream: Box<dyn ReadWrite>,
+fn read_http_response<R: Read>(
+    reader: &mut BufReader<R>,
     is_head: bool,
     max_bytes: usize,
 ) -> Result<RawResponse> {
-    let mut reader = BufReader::with_capacity(16 * 1024, stream);
-
     // Status line
-    let status_line = read_line_limited(&mut reader, 8192)?;
+    let status_line = read_line_limited(reader, 8192)?;
     let trimmed = status_line.trim_end_matches(&['\r', '\n'][..]);
     if !trimmed.starts_with("HTTP/") {
         return Err(NetError::Http(format!("malformed status line: '{}'", trimmed)));
     }
     let mut parts = trimmed.splitn(3, ' ');
-    let _version = parts.next();
+    let version = parts.next().unwrap_or("");
+    let http11 = version.starts_with("HTTP/1.1");
     let status_str = parts
         .next()
         .ok_or_else(|| NetError::Http("missing HTTP status code".into()))?;
@@ -501,7 +677,7 @@ fn read_http_response(
     let mut headers = Vec::new();
     let mut header_bytes = 0usize;
     loop {
-        let line = read_line_limited(&mut reader, 16 * 1024)?;
+        let line = read_line_limited(reader, 16 * 1024)?;
         header_bytes += line.len();
         if header_bytes > 64 * 1024 {
             return Err(NetError::Http("response headers exceeded 64 KB".into()));
@@ -523,6 +699,7 @@ fn read_http_response(
     if no_body {
         return Ok(RawResponse {
             status,
+            http11,
             headers,
             body: Vec::new(),
         });
@@ -534,7 +711,7 @@ fn read_http_response(
     });
 
     let body = if is_chunked {
-        read_chunked_body(&mut reader, max_bytes)?
+        read_chunked_body(reader, max_bytes)?
     } else if let Some(cl_val) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
@@ -548,14 +725,15 @@ fn read_http_response(
             return Err(NetError::ResponseTooLarge(max_bytes));
         }
         let mut buf = vec![0u8; content_len];
-        read_exact_or_err(&mut reader, &mut buf)?;
+        read_exact_or_err(reader, &mut buf)?;
         buf
     } else {
-        read_to_eof_limited(&mut reader, max_bytes)?
+        read_to_eof_limited(reader, max_bytes)?
     };
 
     Ok(RawResponse {
         status,
+        http11,
         headers,
         body,
     })

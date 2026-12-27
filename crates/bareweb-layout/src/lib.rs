@@ -22,7 +22,7 @@ mod tests {
     use super::*;
     use bareweb_dom::{apply_styles, parse_html, Color};
 
-    use crate::framebuffer::{adler32, crc32};
+    use crate::framebuffer::{crc32, zlib_decompress};
 
     fn parse_and_style(html: &str) -> bareweb_dom::Document {
         let mut doc = parse_html(html);
@@ -184,40 +184,34 @@ mod tests {
         assert!(seen_iend, "missing IEND");
         assert_eq!(pos, png.len(), "trailing bytes after IEND");
 
-        // Verify zlib header (CMF=0x78, FLG=0x01, check % 31 == 0).
-        assert!(idat_bytes.len() >= 2 + 5 + 4);
-        assert_eq!(idat_bytes[0], 0x78);
-        assert_eq!(idat_bytes[1], 0x01);
-        assert_eq!(((idat_bytes[0] as u16) * 256 + idat_bytes[1] as u16) % 31, 0);
-
-        // Decode stored DEFLATE blocks and verify framing & content.
-        let mut p = 2usize;
-        let mut raw = Vec::new();
-        let mut bfinal = false;
-        while !bfinal {
-            let hdr = idat_bytes[p];
-            bfinal = (hdr & 0x01) != 0;
-            let btype = (hdr >> 1) & 0x03;
-            assert_eq!(btype, 0, "expected stored DEFLATE block");
-            let blen = u16::from_le_bytes(idat_bytes[p + 1..p + 3].try_into().unwrap());
-            let nlen = u16::from_le_bytes(idat_bytes[p + 3..p + 5].try_into().unwrap());
-            assert_eq!(blen, !nlen, "invalid stored block LEN/NLEN");
-            p += 5;
-            raw.extend_from_slice(&idat_bytes[p..p + blen as usize]);
-            p += blen as usize;
-        }
-        let stored_adler = u32::from_be_bytes(idat_bytes[p..p + 4].try_into().unwrap());
-        assert_eq!(p + 4, idat_bytes.len());
-        assert_eq!(stored_adler, adler32(&raw), "Adler-32 mismatch");
+        // zlib stream: CMF method 8, 32K window, header checksum valid.
+        assert!(idat_bytes.len() >= 6);
+        assert_eq!(idat_bytes[0] & 0x0f, 8, "zlib compression method must be deflate");
+        assert_eq!(
+            ((idat_bytes[0] as u16) * 256 + idat_bytes[1] as u16) % 31,
+            0,
+            "invalid zlib header checksum"
+        );
 
         let row_bytes = (expected_w as usize) * 4;
-        assert_eq!(raw.len(), (expected_h as usize) * (1 + row_bytes));
+        let raw_len = (expected_h as usize) * (1 + row_bytes);
+        let raw = zlib_decompress(&idat_bytes, raw_len);
+        assert_eq!(raw.len(), raw_len);
+
+        // Reconstruct Sub-filtered scanlines and compare with the source framebuffer.
         for y in 0..(expected_h as usize) {
             let row_off = y * (1 + row_bytes);
-            assert_eq!(raw[row_off], 0, "expected filter type None");
+            assert_eq!(raw[row_off], 1, "expected filter type Sub");
+            let filtered = &raw[row_off + 1..row_off + 1 + row_bytes];
+            let mut recon = vec![0u8; row_bytes];
+            for i in 0..row_bytes {
+                let left = if i >= 4 { recon[i - 4] } else { 0 };
+                recon[i] = filtered[i].wrapping_add(left);
+            }
             assert_eq!(
-                &raw[row_off + 1..row_off + 1 + row_bytes],
-                &expected_rgba[y * row_bytes..(y + 1) * row_bytes]
+                recon,
+                expected_rgba[y * row_bytes..(y + 1) * row_bytes],
+                "scanline {y} mismatch after Sub unfilter"
             );
         }
     }
@@ -231,11 +225,17 @@ mod tests {
         let png = fb.to_png();
         verify_png_structure(&png, 3, 2, &fb.pixels);
 
-        // Image > 65535 raw bytes (forces multiple stored DEFLATE blocks!)
-        let mut big = Framebuffer::new(200, 100); // 200*(1+800) = 160200 bytes (3 blocks)
+        // Larger image: compressed PNG must stay far smaller than the raw framebuffer.
+        let mut big = Framebuffer::new(200, 100);
         big.fill_rect(10, 10, 80, 40, Color { r: 99, g: 150, b: 210, a: 255 });
         let big_png = big.to_png();
         verify_png_structure(&big_png, 200, 100, &big.pixels);
+        assert!(
+            big_png.len() < big.pixels.len() / 2,
+            "compressed PNG should be much smaller than raw RGBA, got {} vs {}",
+            big_png.len(),
+            big.pixels.len()
+        );
     }
 
     #[test]

@@ -190,7 +190,10 @@ pub fn format_dump(session: &mut BrowserSession, format: DumpFormat) -> Result<S
 }
 
 /// Renders the current page into a PNG or PPM file with a minimal browser chrome bar.
-pub fn save_screenshot_with_chrome(session: &BrowserSession, path: &str) -> Result<(), String> {
+pub fn save_screenshot_with_chrome(session: &mut BrowserSession, path: &str) -> Result<(), String> {
+    session
+        .ensure_layout()
+        .map_err(|e| format!("layout failed: {}", e))?;
     let layout = session
         .layout
         .as_ref()

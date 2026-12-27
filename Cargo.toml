@@ -14,11 +14,11 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
-# Aggressive size/resource release profile:
-# opt-level = "z" minimizes binary size (suppressing loop unrolling and favoring
-# tighter codegen over "s"), matching the bare-minimum footprint goal.
+# Release profile: optimize for speed while LTO + strip keep the binary small.
+# Measured against opt-level = "z": "3" wins screenshot/JS/crawl time with a
+# modest size increase that remains far below Blood Browser.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
