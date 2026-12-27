@@ -186,4 +186,4 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 
 ## License
 
-Licensed under either of MIT or Apache-2.0, at your option (`MIT OR Apache-2.0`).
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`).
