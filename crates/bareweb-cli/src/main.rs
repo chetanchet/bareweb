@@ -9,7 +9,9 @@ use std::env;
 use std::process;
 
 use args::{parse_args, usage_text, Mode, Options};
-use bareweb_agent::{run_http_server, run_stdio_loop, BrowserSession, SessionConfig};
+use bareweb_agent::{
+    run_http_server, run_mcp_stdio_loop, run_stdio_loop, BrowserSession, SessionConfig,
+};
 use interactive::run_interactive;
 use render::{format_dump, format_stats, save_screenshot_with_chrome};
 
@@ -97,6 +99,14 @@ fn run() -> Result<(), String> {
         Mode::Serve { addr, token } => {
             let mut session = build_session(&cfg.options)?;
             run_http_server(&mut session, &addr, token).map_err(|e| e.to_string())
+        }
+        Mode::Mcp => {
+            let mut session = build_session(&cfg.options)?;
+            run_mcp_stdio_loop(&mut session).map_err(|e| format!("mcp stdio error: {}", e))?;
+            if cfg.options.show_stats {
+                eprint!("{}", format_stats(&session));
+            }
+            Ok(())
         }
         Mode::Interactive { url, gui } => {
             let mut session = build_session(&cfg.options)?;
