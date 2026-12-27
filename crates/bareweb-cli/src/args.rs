@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+pub use bareweb_net::RuntimeProfile;
+
 pub const DEFAULT_VIEWPORT_W: u32 = 1024;
 pub const DEFAULT_VIEWPORT_H: u32 = 768;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -61,6 +63,7 @@ pub enum Mode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    pub profile: RuntimeProfile,
     pub allow_http: bool,
     pub block_trackers: bool,
     pub blocklist_file: Option<String>,
@@ -79,9 +82,17 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
+        Self::for_profile(RuntimeProfile::Privacy)
+    }
+}
+
+impl Options {
+    pub fn for_profile(profile: RuntimeProfile) -> Self {
+        let compat = profile == RuntimeProfile::Compat;
         Self {
-            allow_http: false,
-            block_trackers: true,
+            profile,
+            allow_http: compat,
+            block_trackers: !compat,
             blocklist_file: None,
             fetch_css: true,
             viewport_w: DEFAULT_VIEWPORT_W,
@@ -91,7 +102,7 @@ impl Default for Options {
             show_stats: false,
             headless: false,
             gui: false,
-            enable_js: false,
+            enable_js: profile.default_enable_js(),
             js_mem_mb: DEFAULT_JS_MEM_MB,
             js_timeout_ms: DEFAULT_JS_TIMEOUT_MS,
         }
@@ -133,6 +144,10 @@ where
 {
     let args: Vec<String> = iter.into_iter().map(Into::into).collect();
     let mut opts = Options::default();
+    let mut profile = RuntimeProfile::Privacy;
+    let mut js_override: Option<bool> = None;
+    let mut block_override: Option<bool> = None;
+    let mut allow_http_override: Option<bool> = None;
     let mut dump_format: Option<DumpFormat> = None;
     let mut screenshot_path: Option<String> = None;
     let mut agent_mode = false;
@@ -166,10 +181,22 @@ where
             }
             "--headless" => opts.headless = true,
             "--gui" => opts.gui = true,
-            "--allow-http" => opts.allow_http = true,
-            "--no-block" => opts.block_trackers = false,
+            "--allow-http" => allow_http_override = Some(true),
+            "--https-only" => allow_http_override = Some(false),
+            "--no-block" => block_override = Some(false),
+            "--block" => block_override = Some(true),
             "--no-css" => opts.fetch_css = false,
-            "--js" => opts.enable_js = true,
+            "--js" => js_override = Some(true),
+            "--no-js" => js_override = Some(false),
+            "--profile" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--profile requires privacy|compat".to_string())?;
+                profile = RuntimeProfile::parse(val).ok_or_else(|| {
+                    format!("invalid --profile '{}': expected privacy|compat", val)
+                })?;
+                i += 1;
+            }
             "--stats" => opts.show_stats = true,
             "--agent" => agent_mode = true,
             "--dump" => {
@@ -336,6 +363,11 @@ where
                             }
                             opts.js_timeout_ms = ms;
                         }
+                        "--profile" => {
+                            profile = RuntimeProfile::parse(v).ok_or_else(|| {
+                                format!("invalid --profile '{}': expected privacy|compat", v)
+                            })?;
+                        }
                         _ => return Err(format!("unknown flag '{}'", k)),
                     }
                 } else {
@@ -350,6 +382,12 @@ where
 
         i += 1;
     }
+
+    opts.profile = profile;
+    let profile_defaults = Options::for_profile(profile);
+    opts.allow_http = allow_http_override.unwrap_or(profile_defaults.allow_http);
+    opts.block_trackers = block_override.unwrap_or(profile_defaults.block_trackers);
+    opts.enable_js = js_override.unwrap_or(profile_defaults.enable_js);
 
     let mode_count = usize::from(dump_format.is_some())
         + usize::from(screenshot_path.is_some())
@@ -443,12 +481,18 @@ MODES:
   --serve <addr>           Run loopback-only HTTP JSON control server for AI agents
   --token <tok>            Require Authorization: Bearer <tok> for --serve
 
-PRIVACY & SECURITY OPTIONS:
-  --allow-http             Allow plain HTTP for non-localhost hosts (default: HTTPS-only)
-  --no-block               Disable built-in tracker/ad/telemetry blocking (default: ON)
+PROFILE & PRIVACY OPTIONS:
+  --profile privacy|compat Runtime profile (default: privacy)
+                           privacy: HTTPS-only, tracker blocking, DNT/GPC, JS off
+                           compat: JS on, compatible UA/headers, relaxed privacy blocks
+  --allow-http             Allow plain HTTP for non-localhost hosts (privacy default: off)
+  --https-only             Force HTTPS-only even in --profile compat
+  --no-block               Disable built-in tracker/ad/telemetry blocking
+  --block                  Enable tracker/ad/telemetry blocking (privacy default: ON)
   --blocklist <file>       Load additional hosts/domains to block
   --no-css                 Skip fetching external <link rel=\"stylesheet\"> files
-  --js                     Enable opt-in sandboxed QuickJS-ng engine (default: OFF)
+  --js                     Enable sandboxed QuickJS-ng engine (privacy default: OFF)
+  --no-js                  Disable JavaScript even in --profile compat
   --js-mem <mb>            QuickJS-ng memory limit in MB (default: 16)
   --js-timeout <ms>        QuickJS-ng per-turn timeout in ms (default: 200)
   --viewport <WxH>         Layout viewport dimensions (default: 1024x768)
@@ -524,6 +568,7 @@ mod tests {
         );
         assert!(cfg.options.allow_http);
         assert!(!cfg.options.block_trackers);
+        assert_eq!(cfg.options.profile, RuntimeProfile::Privacy);
         assert_eq!(cfg.options.timeout_secs, 5);
         assert_eq!(cfg.options.max_bytes, 1024);
     }
@@ -631,5 +676,42 @@ mod tests {
         assert!(parse_args(["--js-timeout", "nope"]).is_err());
         assert!(parse_args(["--js-timeout"]).is_err());
         assert!(parse_args(["--js-timeout=0"]).is_err());
+    }
+
+    #[test]
+    fn parse_profile_privacy_and_compat_with_overrides() {
+        let default_cfg = parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
+        assert_eq!(default_cfg.options.profile, RuntimeProfile::Privacy);
+        assert!(!default_cfg.options.enable_js);
+        assert!(!default_cfg.options.allow_http);
+        assert!(default_cfg.options.block_trackers);
+
+        let compat = parse_args([
+            "--profile",
+            "compat",
+            "--headless",
+            "--agent",
+        ])
+        .unwrap();
+        assert_eq!(compat.options.profile, RuntimeProfile::Compat);
+        assert!(compat.options.enable_js);
+        assert!(compat.options.allow_http);
+        assert!(!compat.options.block_trackers);
+
+        let compat_eq = parse_args(["--profile=compat", "--no-js", "--block", "--https-only", "--headless", "--serve", "127.0.0.1:9"]).unwrap();
+        assert_eq!(compat_eq.options.profile, RuntimeProfile::Compat);
+        assert!(!compat_eq.options.enable_js);
+        assert!(compat_eq.options.block_trackers);
+        assert!(!compat_eq.options.allow_http);
+
+        let privacy_js = parse_args(["--profile", "privacy", "--js", "file:///tmp/x.html"]).unwrap();
+        assert_eq!(privacy_js.options.profile, RuntimeProfile::Privacy);
+        assert!(privacy_js.options.enable_js);
+        assert!(!privacy_js.options.allow_http);
+
+        assert!(parse_args(["--profile", "stealth"]).is_err());
+        assert!(parse_args(["--profile"]).is_err());
+        assert!(usage_text().contains("--profile privacy|compat"));
+        assert!(usage_text().contains("--no-js"));
     }
 }

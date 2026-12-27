@@ -9,7 +9,17 @@ use crate::protocol::{
     handle_request, is_loopback_addr, run_http_server, MAX_HTTP_BODY_BYTES,
 };
 use crate::session::{read_rss_kb, BrowserSession, SessionConfig};
+use bareweb_net::RuntimeProfile;
 use crate::JsonValue;
+
+fn calculator_fixture_url() -> String {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/calculator.html");
+    let canonical = path
+        .canonicalize()
+        .unwrap_or_else(|_| panic!("missing calculator fixture at {}", path.display()));
+    format!("file://{}", canonical.display())
+}
 
 fn unique_tmp_path(name: &str) -> String {
     let nanos = SystemTime::now()
@@ -474,6 +484,43 @@ fn js_disabled_by_default() {
 }
 
 #[test]
+fn privacy_and_compat_session_profiles() {
+    let privacy_cfg = SessionConfig::for_profile(RuntimeProfile::Privacy);
+    assert_eq!(privacy_cfg.profile, RuntimeProfile::Privacy);
+    assert!(!privacy_cfg.enable_js);
+    assert!(privacy_cfg.https_only);
+    assert!(privacy_cfg.block_trackers);
+    assert!(privacy_cfg.send_dnt_gpc);
+
+    let compat_cfg = SessionConfig::for_profile(RuntimeProfile::Compat);
+    assert_eq!(compat_cfg.profile, RuntimeProfile::Compat);
+    assert!(compat_cfg.enable_js);
+    assert!(!compat_cfg.https_only);
+    assert!(compat_cfg.allow_http);
+    assert!(!compat_cfg.block_trackers);
+    assert!(!compat_cfg.send_dnt_gpc);
+    assert_eq!(compat_cfg.js_memory_limit_mb, 16);
+    assert_eq!(compat_cfg.js_timeout_ms, 200);
+
+    let html = r#"<html><head><title>Compat</title></head><body><p id="out">before</p><script>document.getElementById('out').textContent='after';</script></body></html>"#;
+    let mut compat = BrowserSession::new(compat_cfg);
+    compat
+        .navigate(&format!("data:text/html,{}", html))
+        .unwrap();
+    assert!(compat.stats().js_enabled);
+    assert!(compat.text().contains("after"));
+    assert!(!compat.text().contains("before"));
+
+    let mut privacy = BrowserSession::new(SessionConfig::for_profile(RuntimeProfile::Privacy));
+    privacy
+        .navigate(&format!("data:text/html,{}", html))
+        .unwrap();
+    assert!(!privacy.stats().js_enabled);
+    assert!(privacy.text().contains("before"));
+    assert!(!privacy.text().contains("after"));
+}
+
+#[test]
 fn js_enabled_calculator_and_timers() {
     let cfg = SessionConfig {
         enable_js: true,
@@ -481,7 +528,7 @@ fn js_enabled_calculator_and_timers() {
     };
     let mut session = BrowserSession::new(cfg);
     session
-        .navigate("file:///home/chetanchet9/pro/test/calculator.html")
+        .navigate(&calculator_fixture_url())
         .unwrap();
     assert!(session.stats().js_enabled);
     assert!(session.stats().js_scripts_run >= 1);

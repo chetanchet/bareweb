@@ -10,7 +10,9 @@ use bareweb_dom::{
 };
 use bareweb_js::{JsConfig, JsError, JsRuntime, JsStats};
 use bareweb_layout::{draw_chrome_bar, layout_document, render_layout, LayoutResult};
-use bareweb_net::{encode_form, HttpClient, NetError, PrivacyPolicy, Response};
+use bareweb_net::{
+    decode_text, encode_form, HttpClient, NetError, PrivacyPolicy, Response, RuntimeProfile,
+};
 
 use crate::json::JsonValue;
 
@@ -22,6 +24,7 @@ const MAX_STYLESHEET_BYTES: usize = 512 * 1024;
 /// Configuration for a `BrowserSession`, mirroring `PrivacyPolicy` plus viewport & CSS options.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
+    pub profile: RuntimeProfile,
     pub block_trackers: bool,
     pub strip_tracking_params: bool,
     pub https_only: bool,
@@ -45,6 +48,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         let policy = PrivacyPolicy::default();
         Self {
+            profile: policy.profile,
             block_trackers: policy.block_trackers,
             strip_tracking_params: policy.strip_tracking_params,
             https_only: policy.https_only,
@@ -67,8 +71,34 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    /// Session defaults for a runtime profile (`privacy` keeps JS off; `compat` turns JS on).
+    pub fn for_profile(profile: RuntimeProfile) -> Self {
+        let policy = PrivacyPolicy::for_profile(profile);
+        Self {
+            profile,
+            block_trackers: policy.block_trackers,
+            strip_tracking_params: policy.strip_tracking_params,
+            https_only: policy.https_only,
+            allow_local_http: policy.allow_local_http,
+            allow_http: policy.allow_http,
+            block_third_party_cookies: policy.block_third_party_cookies,
+            send_dnt_gpc: policy.send_dnt_gpc,
+            max_redirects: policy.max_redirects,
+            max_response_bytes: policy.max_response_bytes,
+            timeout_secs: policy.timeout_secs,
+            user_agent: policy.user_agent,
+            custom_blocked_domains: policy.custom_blocked_domains,
+            viewport: (1024, 768),
+            fetch_stylesheets: true,
+            enable_js: profile.default_enable_js(),
+            js_memory_limit_mb: 16,
+            js_timeout_ms: 200,
+        }
+    }
+
     pub fn to_privacy_policy(&self) -> PrivacyPolicy {
         PrivacyPolicy {
+            profile: self.profile,
             block_trackers: self.block_trackers,
             strip_tracking_params: self.strip_tracking_params,
             https_only: self.https_only && !self.allow_http,
@@ -947,11 +977,7 @@ impl BrowserSession {
             let resolved = resolve_url(base_url, href);
             match self.client.fetch_subresource(&resolved, Some(base_url)) {
                 Ok(resp) if (200..300).contains(&resp.status) && resp.body.len() <= MAX_STYLESHEET_BYTES => {
-                    if let Ok(css) = String::from_utf8(resp.body) {
-                        sheets.push(css);
-                    } else {
-                        skipped += 1;
-                    }
+                    sheets.push(resp.text());
                 }
                 _ => {
                     skipped += 1;
@@ -1206,12 +1232,12 @@ fn decode_response_html(resp: &Response) -> String {
 }
 
 fn decode_entry_html(body: &[u8], content_type: &str) -> String {
-    let raw = String::from_utf8_lossy(body);
+    let raw = decode_text(body, content_type);
     let ct = content_type.to_ascii_lowercase();
     if ct.starts_with("text/plain") {
         format!("<pre>{}</pre>", escape_html(&raw))
     } else {
-        raw.into_owned()
+        raw
     }
 }
 

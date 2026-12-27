@@ -2,7 +2,7 @@
 
 **bareweb** is a bare-minimum, zero-Google, low-resource, privacy-first web browser and headless AI-agent engine written in pure Rust (`std`-only across the workspace).
 
-It intentionally ships **no Chromium, no Blink, no V8, no Skia, no fontconfig, no GTK/Qt, no telemetry, and zero external crates.io dependencies** (using only the system OpenSSL TLS library for strict-verified HTTPS and an opt-in vendored core build of MIT-licensed **QuickJS-ng `v0.18.0`** for JavaScript — **disabled by default**).
+It intentionally ships **no Chromium, no Blink, no V8, no Skia, no fontconfig, no GTK/Qt, no telemetry, and zero external crates.io dependencies** (using the system OpenSSL TLS library for strict-verified HTTPS, system `libz` / `libbrotlidec` for HTTP content decoding, and an opt-in vendored core build of MIT-licensed **QuickJS-ng `v0.18.0`** for JavaScript — **disabled by default** in the `privacy` profile).
 
 ---
 
@@ -15,7 +15,7 @@ Six compact workspace crates, each pure Rust `std` with zero external Cargo depe
 | `bareweb-dom` | Arena-based DOM (with mutation/fragment helpers), HTML5-style recovery parser, CSS parser/cascade, selector engine, snapshot/Markdown/agent extractor, form submission builder | None (`std` only) |
 | `bareweb-layout` | CPU-only block/inline layout engine, built-in bitmap font, RGBA8 software framebuffer, hit-testing, chrome bar, pure-Rust PNG & PPM encoders | None (`std` only) |
 | `bareweb-js` | Opt-in sandboxed **QuickJS-ng `v0.18.0`** engine (vendored core only; NO `quickjs-libc`/`os`/`std`) with live DOM/Web API bridge, timers, in-memory storage, and `bareweb-net`-routed `fetch()` | None (`std` only; vendored MIT C core) |
-| `bareweb-net` | Privacy-first HTTP/1.1 + HTTPS client (strict TLS cert/SNI/hostname verification), built-in tracker/ad blocklist, tracking query parameter stripper, in-memory cookie jar, `file://` & `data:` support | None (`std` only; system `libssl`/`libcrypto`) |
+| `bareweb-net` | Privacy-first HTTP/1.1 + HTTPS client (strict TLS cert/SNI/hostname verification), gzip/deflate/brotli decoding, charset detection, built-in tracker/ad blocklist, tracking query parameter stripper, in-memory cookie jar, `file://` & `data:` support | None (`std` only; system `libssl`/`libcrypto`/`libz`/`libbrotlidec`) |
 | `bareweb-agent` | RFC 8259 JSON parser/serializer, stateful `BrowserSession` (history, navigation, click/fill/submit, CSS fetching, screenshots, opt-in JS), JSON-RPC stdio loop, loopback-only HTTP control API | None (`std` only) |
 | `bareweb-cli` | `bareweb` binary: hand-written arg parser, interactive terminal browser (single-key TTY / line prompt), headless dump/screenshot/agent/serve modes | None (`std` only) |
 
@@ -24,7 +24,8 @@ Six compact workspace crates, each pure Rust `std` with zero external Cargo depe
 ## Security & Privacy Guarantees
 
 - **Zero Google / Big-Tech dependencies**: No Chromium, V8, Skia, protobuf, googleapis, WebView, or Chrome user-agent fingerprint (`BareWeb/0.1 (Minimal Privacy Browser)`).
-- **JavaScript OFF by default (opt-in sandboxed QuickJS-ng `v0.18.0`)**: Without `--js`, `<script>` tags are never executed, never leaked into rendered text or snapshots, and no JS runtime is allocated. When `--js` is passed:
+- **Runtime profiles (`--profile privacy|compat`)**: `privacy` is the default and keeps the strict policy below. `compat` is for real-web and automation workloads: sandboxed QuickJS-ng is on by default (same 16 MiB heap, 200 ms timeout, and zero-OS-bindings sandbox), HTTP uses a compatible User-Agent without DNT/GPC, and HTTPS-only / tracker blocking / tracking-parameter stripping / third-party cookie blocking are relaxed. Explicit flags such as `--js`, `--no-js`, `--allow-http`, `--https-only`, `--block`, and `--no-block` still override the selected profile.
+- **JavaScript OFF by default in `privacy` (opt-in sandboxed QuickJS-ng `v0.18.0`)**: Without `--js`, `<script>` tags are never executed, never leaked into rendered text or snapshots, and no JS runtime is allocated. When `--js` is passed (or `--profile compat` is selected):
   - Vendored core engine only (`vendor/quickjs-ng/`, MIT license) — **no `quickjs-libc`, no `os`, no `std`, no filesystem or process access**.
   - Fresh isolated realm (`reset()`) on every navigation/back/forward/reload so pages cannot leak globals or listeners across origins.
   - Hard **memory limit** (`--js-mem`, default **16 MiB**) and **stack limit** (512 KiB).
@@ -39,13 +40,14 @@ Six compact workspace crates, each pure Rust `std` with zero external Cargo depe
 - **Tracking query parameter stripping (ON by default)**: Strips `utm_*`, `fbclid`, `gclid`, `yclid`, `mc_cid`, `mc_eid`, `msclkid`, `_hsenc`, `_hsmi`, `mkt_tok`, `igshid`, `ref_src`, `ref_url`, `spm`, etc.
 - **In-memory cookies only**: Third-party cookies are blocked by default. Nothing is written to disk (no history, cookies, or cache).
 - **Cross-origin `Referer` suppression**: Sends `DNT: 1` and `Sec-GPC: 1`, and never leaks cross-origin `Referer` headers.
-- **Hard resource limits**: Configurable response byte cap (`--max-bytes`, default 8 MiB), network timeout (`--timeout`, default 15 s), redirect cap (10 hops), JSON nesting depth limit, `Accept-Encoding: identity` (no decompression bombs), and loopback-only `--serve` binding by default.
+- **HTTP compression and charset decoding**: Requests advertise `Accept-Encoding: gzip, deflate, br`. gzip/deflate are decoded with system `libz` and brotli with system `libbrotlidec`. Decompressed bodies are still capped by `--max-bytes` to limit decompression bombs. HTML/text is decoded from BOM, `Content-Type` charset, and `<meta charset>` / `<meta http-equiv="Content-Type">`, supporting UTF-8, ISO-8859-1/Latin-1, and Windows-1252, with UTF-8 lossy fallback.
+- **Hard resource limits**: Configurable response byte cap (`--max-bytes`, default 8 MiB), network timeout (`--timeout`, default 15 s), redirect cap (10 hops), JSON nesting depth limit, decompressed-body cap, and loopback-only `--serve` binding by default.
 
 ---
 
 ## Building
 
-Requires a minimal Rust stable toolchain (edition 2021) and system OpenSSL dev headers/libraries.
+Requires a minimal Rust stable toolchain (edition 2021) plus system OpenSSL, zlib, and brotli development headers/libraries (`libssl-dev`, `zlib1g-dev`, `libbrotli-dev` on Debian/Ubuntu).
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -93,6 +95,7 @@ bareweb --headless --dump markdown https://example.org
 bareweb --headless --dump agent https://example.org --stats
 bareweb --headless --dump json https://example.org
 bareweb --headless --dump links file:///path/to/page.html
+bareweb --profile compat --headless --dump text https://example.org
 ```
 
 ### Headless screenshot (PNG or PPM)
@@ -108,13 +111,16 @@ bareweb --headless --screenshot out.ppm --viewport 1280x720 https://example.org
 
 ```bash
 # Default: JS is OFF
-bareweb --headless --dump text --stats file:///path/to/calculator.html
+bareweb --headless --dump text --stats file:///path/to/tests/fixtures/calculator.html
 
 # Opt-in sandboxed QuickJS-ng with custom resource limits
-bareweb --js --js-mem 16 --js-timeout 200 --headless --dump agent --stats file:///path/to/calculator.html
+bareweb --js --js-mem 16 --js-timeout 200 --headless --dump agent --stats file:///path/to/tests/fixtures/calculator.html
+
+# Compatibility profile enables the same sandboxed engine by default
+bareweb --profile compat --headless --dump agent --stats file:///path/to/tests/fixtures/calculator.html
 
 # Interactive calculator with live JS DOM updates
-bareweb --js file:///path/to/calculator.html
+bareweb --js file:///path/to/tests/fixtures/calculator.html
 ```
 
 ### Headless AI-agent JSON-RPC over stdio
@@ -123,6 +129,8 @@ bareweb --js file:///path/to/calculator.html
 bareweb --headless --agent
 # Or with opt-in sandboxed JS:
 bareweb --js --js-mem 16 --js-timeout 200 --headless --agent
+# Compatibility profile turns sandboxed JS on by default:
+bareweb --profile compat --headless --agent
 ```
 
 Example JSON-lines requests (stdin) — responses are single-line JSON (stdout):
@@ -147,7 +155,7 @@ Example JSON-lines requests (stdin) — responses are single-line JSON (stdout):
 Example driving `calculator.html` via `--js --headless --agent` (buttons `7`, `+`, `5`, `=` then reading `#display.value`):
 
 ```json
-{"id":1,"method":"navigate","params":{"url":"file:///home/chetanchet9/pro/test/calculator.html"}}
+{"id":1,"method":"navigate","params":{"url":"file:///path/to/tests/fixtures/calculator.html"}}
 {"id":2,"method":"click","params":{"text":"7"}}
 {"id":3,"method":"click","params":{"text":"+"}}
 {"id":4,"method":"click","params":{"text":"5"}}
@@ -164,6 +172,7 @@ Simple shorthand `{ "cmd": "navigate", "url": "..." }` is also supported.
 
 ```bash
 bareweb --headless --serve 127.0.0.1:8765 --token secret123
+bareweb --profile compat --headless --serve 127.0.0.1:8765 --token secret123
 ```
 
 Non-loopback bind addresses (e.g. `0.0.0.0:8765`) are refused by default.
@@ -181,11 +190,15 @@ curl -X POST http://127.0.0.1:8765/rpc \
 
 | Flag | Default | Description |
 |---|---|---|
-| `--allow-http` | off | Relax HTTPS-only for non-localhost hosts |
-| `--no-block` | off (blocking ON) | Disable built-in tracker/ad/telemetry blocking |
+| `--profile privacy\|compat` | `privacy` | Select privacy-first or compatibility/automation defaults |
+| `--allow-http` | off in `privacy` | Relax HTTPS-only for non-localhost hosts |
+| `--https-only` | on in `privacy` | Force HTTPS-only even in `--profile compat` |
+| `--no-block` | off (blocking ON in `privacy`) | Disable built-in tracker/ad/telemetry blocking |
+| `--block` | on in `privacy` | Re-enable tracker blocking in `--profile compat` |
 | `--blocklist <file>` | none | Load additional hosts/domains to block |
 | `--no-css` | off (CSS ON) | Skip fetching external `<link rel="stylesheet">` files |
-| `--js` | off | Enable opt-in sandboxed QuickJS-ng engine (disabled by default) |
+| `--js` | off in `privacy` | Enable sandboxed QuickJS-ng engine |
+| `--no-js` | off | Disable JavaScript even in `--profile compat` |
 | `--js-mem <mb>` | `16` | QuickJS-ng heap memory limit in MB |
 | `--js-timeout <ms>` | `200` | QuickJS-ng per-turn execution timeout in ms |
 | `--viewport <WxH>` | `1024x768` | Layout viewport dimensions |
@@ -199,14 +212,14 @@ curl -X POST http://127.0.0.1:8765/rpc \
 
 ## Verified Metrics
 
-Measured on `aarch64-unknown-linux-gnu` with `rustc 1.100.1` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`):
+Measured on `x86_64-unknown-linux-gnu` with `rustc 1.83.0` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`):
 
 | Metric | Value |
 |---|---|
 | External Cargo dependencies | **0** (all 6 crates pure `std` Rust + vendored MIT QuickJS-ng `v0.18.0` core) |
-| Stripped release binary (`target/release/bareweb`) | **1.7 MB** (1,774,384 bytes; was 645 KB pre-QuickJS) |
-| Headless RSS memory (JS OFF, `calculator.html`) | **4,624 KB** (~4.5 MB) |
-| Headless RSS memory (`--js` ON, `calculator.html`) | **6,196 KB** (~6.1 MB; QuickJS heap: `287,492` bytes) |
-| Unit tests (`cargo test --workspace`) | **74 passed, 0 failed** (`bareweb-dom`: 19, `bareweb-net`: 14, `bareweb-cli`: 11, `bareweb-layout`: 10, `bareweb-js`: 10, `bareweb-agent`: 10) |
+| Stripped release binary (`target/release/bareweb`) | **2.0 MB** (2,050,512 bytes) |
+| Headless RSS memory (`privacy`, JS OFF, `tests/fixtures/calculator.html`) | **4,680 KB** (~4.6 MB) |
+| Headless RSS memory (`--profile compat`, JS ON, `tests/fixtures/calculator.html`) | **6,620 KB** (~6.5 MB; QuickJS heap: `299,544` bytes) |
+| Unit tests (`cargo test --workspace`) | **82 passed, 0 failed** (`bareweb-dom`: 19, `bareweb-net`: 20, `bareweb-cli`: 12, `bareweb-layout`: 10, `bareweb-js`: 10, `bareweb-agent`: 11) |
 | Compiler warnings | **0** (Rust + `c/shim.c` `-Wall -Wextra -Werror`) |
-| Linked shared libraries | `libm.so.6`, `libssl.so.3`, `libcrypto.so.3`, `libgcc_s.so.1`, `libc.so.6` (+ OpenSSL's `libz.so.1`, `libzstd.so.1`) |
+| Linked shared libraries | `libm.so.6`, `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`, `libgcc_s.so.1`, `libc.so.6` |

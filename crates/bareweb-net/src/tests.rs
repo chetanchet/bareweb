@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::client::HttpClient;
 use crate::cookies::{CookieJar, SameSite};
+use crate::decompress::{decode_content_encoding, test_support, ACCEPT_ENCODING};
 use crate::error::NetError;
 use crate::privacy::PrivacyPolicy;
+use crate::profile::{RuntimeProfile, COMPAT_USER_AGENT};
 use crate::url::{encode_form, percent_decode, percent_encode, same_site, Url};
 
 fn spawn_mock_server<F>(handler: F) -> (String, thread::JoinHandle<()>)
@@ -264,7 +266,7 @@ fn mock_get_privacy_headers_and_param_stripping() {
         assert!(req.starts_with("GET /hello?keep=1 HTTP/1.1\r\n"), "req={}", req);
         assert!(lower.contains("dnt: 1\r\n"));
         assert!(lower.contains("sec-gpc: 1\r\n"));
-        assert!(lower.contains("accept-encoding: identity\r\n"));
+        assert!(lower.contains("accept-encoding: gzip, deflate, br\r\n"));
         assert!(lower.contains("user-agent: bareweb/"));
         assert!(!lower.contains("utm_source"));
         assert!(!lower.contains("gclid"));
@@ -459,4 +461,189 @@ fn mock_too_many_redirects_and_no_referrer_policy() {
     let resp = client2.get(&format!("{}/start", base2)).unwrap();
     handle2.join().unwrap();
     assert_eq!(resp.text(), "ok");
+}
+
+fn http_response(headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut resp = b"HTTP/1.1 200 OK\r\n".to_vec();
+    for (k, v) in headers {
+        resp.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+    }
+    resp.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    resp.extend_from_slice(body);
+    resp
+}
+
+#[test]
+fn gzip_deflate_and_brotli_responses_are_decoded() {
+    let plain = b"<html><body><h1>Compressed Hello</h1></body></html>";
+    let gzip_body = test_support::gzip_compress(plain);
+    let deflate_body = test_support::zlib_compress_wrapped(plain);
+    let raw_deflate_body = test_support::raw_deflate_compress(plain);
+    let brotli_body = test_support::brotli_compress(plain);
+
+    assert_eq!(
+        decode_content_encoding("gzip", &gzip_body, 1024 * 1024).unwrap(),
+        plain
+    );
+    assert_eq!(
+        decode_content_encoding("deflate", &deflate_body, 1024 * 1024).unwrap(),
+        plain
+    );
+    assert_eq!(
+        decode_content_encoding("deflate", &raw_deflate_body, 1024 * 1024).unwrap(),
+        plain
+    );
+    assert_eq!(
+        decode_content_encoding("br", &brotli_body, 1024 * 1024).unwrap(),
+        plain
+    );
+
+    let (base, handle) = spawn_multi_mock_server(3, {
+        let gzip_body = gzip_body.clone();
+        let deflate_body = deflate_body.clone();
+        let brotli_body = brotli_body.clone();
+        move |i, req| {
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.contains(&format!("accept-encoding: {}\r\n", ACCEPT_ENCODING)),
+                "req={}",
+                req
+            );
+            match i {
+                0 => http_response(
+                    &[
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Content-Encoding", "gzip"),
+                    ],
+                    &gzip_body,
+                ),
+                1 => http_response(
+                    &[
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Content-Encoding", "deflate"),
+                    ],
+                    &deflate_body,
+                ),
+                _ => http_response(
+                    &[
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Content-Encoding", "br"),
+                    ],
+                    &brotli_body,
+                ),
+            }
+        }
+    });
+
+    let mut client = HttpClient::new(PrivacyPolicy::default());
+    let gzip_resp = client.get(&format!("{}/gzip", base)).unwrap();
+    let deflate_resp = client.get(&format!("{}/deflate", base)).unwrap();
+    let brotli_resp = client.get(&format!("{}/br", base)).unwrap();
+    handle.join().unwrap();
+    assert_eq!(gzip_resp.text(), String::from_utf8_lossy(plain));
+    assert_eq!(deflate_resp.text(), String::from_utf8_lossy(plain));
+    assert_eq!(brotli_resp.text(), String::from_utf8_lossy(plain));
+}
+
+#[test]
+fn gzip_bomb_is_capped_by_max_bytes() {
+    let huge = vec![b'A'; 64 * 1024];
+    let compressed = test_support::gzip_compress(&huge);
+    assert!(compressed.len() < 1024, "gzip bomb fixture should be small");
+
+    let (base, handle) = spawn_mock_server({
+        let compressed = compressed.clone();
+        move |_| {
+            http_response(
+                &[
+                    ("Content-Type", "text/plain"),
+                    ("Content-Encoding", "gzip"),
+                ],
+                &compressed,
+            )
+        }
+    });
+    let mut policy = PrivacyPolicy::default();
+    policy.max_response_bytes = 1024;
+    let mut client = HttpClient::new(policy);
+    let err = client.get(&format!("{}/bomb", base)).unwrap_err();
+    handle.join().unwrap();
+    assert!(
+        matches!(err, NetError::ResponseTooLarge(1024)),
+        "got {:?}",
+        err
+    );
+}
+
+#[test]
+fn non_utf8_pages_decode_from_header_meta_and_windows_1252() {
+    let latin1_body = b"<html><body>caf\xe9 latin1</body></html>";
+    let cp1252_body = b"<html><body>\x93quoted\x94 windows</body></html>";
+    let meta_body = b"<html><head><meta charset=\"iso-8859-1\"></head><body>caf\xe9 meta</body></html>";
+
+    let (base, handle) = spawn_multi_mock_server(3, move |i, _| match i {
+        0 => http_response(
+            &[("Content-Type", "text/html; charset=iso-8859-1")],
+            latin1_body,
+        ),
+        1 => http_response(
+            &[("Content-Type", "text/html; charset=windows-1252")],
+            cp1252_body,
+        ),
+        _ => http_response(&[("Content-Type", "text/html")], meta_body),
+    });
+
+    let mut client = HttpClient::new(PrivacyPolicy::default());
+    let latin1 = client.get(&format!("{}/latin1", base)).unwrap();
+    let cp1252 = client.get(&format!("{}/cp1252", base)).unwrap();
+    let meta = client.get(&format!("{}/meta", base)).unwrap();
+    handle.join().unwrap();
+
+    assert!(latin1.text().contains("café latin1"), "got {}", latin1.text());
+    assert!(
+        cp1252.text().contains('\u{201C}') && cp1252.text().contains("quoted"),
+        "got {}",
+        cp1252.text()
+    );
+    assert!(meta.text().contains("café meta"), "got {}", meta.text());
+}
+
+#[test]
+fn privacy_and_compat_profiles_set_network_policy() {
+    let privacy = PrivacyPolicy::for_profile(RuntimeProfile::Privacy);
+    assert!(privacy.https_only);
+    assert!(!privacy.allow_http);
+    assert!(privacy.block_trackers);
+    assert!(privacy.strip_tracking_params);
+    assert!(privacy.send_dnt_gpc);
+    assert!(privacy.user_agent.contains("Minimal Privacy Browser"));
+
+    let compat = PrivacyPolicy::for_profile(RuntimeProfile::Compat);
+    assert!(!compat.https_only);
+    assert!(compat.allow_http);
+    assert!(!compat.block_trackers);
+    assert!(!compat.strip_tracking_params);
+    assert!(!compat.send_dnt_gpc);
+    assert_eq!(compat.user_agent, COMPAT_USER_AGENT);
+    assert!(!compat.is_blocked_domain("google-analytics.com"));
+
+    let (base, handle) = spawn_mock_server(|req| {
+        let lower = req.to_ascii_lowercase();
+        assert!(lower.contains("user-agent: mozilla/5.0"), "req={}", req);
+        assert!(!lower.contains("dnt: 1\r\n"), "compat must not send DNT: {}", req);
+        assert!(
+            lower.contains("accept-encoding: gzip, deflate, br\r\n"),
+            "req={}",
+            req
+        );
+        assert!(req.starts_with("GET /hello?utm_source=keep HTTP/1.1\r\n"), "req={}", req);
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    });
+    let mut client = HttpClient::new(compat);
+    let resp = client
+        .get(&format!("{}/hello?utm_source=keep", base))
+        .unwrap();
+    handle.join().unwrap();
+    assert_eq!(resp.text(), "ok");
+    assert_eq!(client.stats.stripped_params, 0);
 }

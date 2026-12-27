@@ -10,6 +10,7 @@ pub use protocol::{
 pub use session::{
     read_rss_kb, AgentError, BrowserSession, HistoryEntry, SessionConfig, SessionStats,
 };
+pub use bareweb_net::RuntimeProfile;
 
 #[cfg(test)]
 mod tests;

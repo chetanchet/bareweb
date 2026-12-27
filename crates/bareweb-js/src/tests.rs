@@ -120,7 +120,10 @@ fn dom_queries_mutation_classlist_style_and_inner_html() {
 
 #[test]
 fn calculator_html_simulation_and_timer_clear() {
-    let html = include_str!("../../../../calculator.html");
+    let html = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/calculator.html"
+    ));
     let mut doc = parse_html(html);
     let mut client = make_client(false);
     let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
