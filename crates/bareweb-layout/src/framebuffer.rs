@@ -1,10 +1,38 @@
 //! Minimal CPU-only RGBA8 software framebuffer, primitive rasterizer,
-//! browser chrome bar helper, PPM (P6) encoder, and pure-Rust PNG encoder
-//! (zlib stored DEFLATE blocks + Adler-32 + CRC-32, zero external crates).
+//! browser chrome bar helper, PPM (P6) encoder, and PNG encoder.
+//! PNG IDAT payloads are zlib-compressed with the system `libz` (already used
+//! by `bareweb-net` for HTTP content decoding). No crates.io dependencies.
+
+use std::os::raw::{c_int, c_ulong};
 
 use bareweb_dom::Color;
 
 use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
+
+const Z_OK: c_int = 0;
+const Z_BEST_SPEED: c_int = 1;
+
+#[link(name = "z")]
+extern "C" {
+    fn compressBound(source_len: c_ulong) -> c_ulong;
+    fn compress2(
+        dest: *mut u8,
+        dest_len: *mut c_ulong,
+        source: *const u8,
+        source_len: c_ulong,
+        level: c_int,
+    ) -> c_int;
+    #[link_name = "crc32"]
+    fn z_crc32(crc: c_ulong, buf: *const u8, len: u32) -> c_ulong;
+}
+
+#[inline]
+fn zlib_crc32(crc: u32, bytes: &[u8]) -> u32 {
+    if bytes.is_empty() {
+        return crc;
+    }
+    unsafe { z_crc32(crc as c_ulong, bytes.as_ptr(), bytes.len() as u32) as u32 }
+}
 
 /// Height in pixels of the minimal browser chrome bar rendered by [`draw_chrome_bar`].
 pub const CHROME_BAR_HEIGHT: u32 = 34;
@@ -115,15 +143,15 @@ impl Framebuffer {
         }
 
         if color.a == 255 {
+            let pixel = [color.r, color.g, color.b, 255];
             let w_usize = self.width as usize;
+            let x0u = x0 as usize;
+            let x1u = x1 as usize;
             for py in y0..y1 {
-                let row_start = (py as usize) * w_usize;
-                for px in x0..x1 {
-                    let idx = (row_start + px as usize) * 4;
-                    self.pixels[idx] = color.r;
-                    self.pixels[idx + 1] = color.g;
-                    self.pixels[idx + 2] = color.b;
-                    self.pixels[idx + 3] = 255;
+                let row_start = ((py as usize) * w_usize + x0u) * 4;
+                let row_end = ((py as usize) * w_usize + x1u) * 4;
+                for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
                 }
             }
         } else {
@@ -332,30 +360,130 @@ impl Framebuffer {
         out
     }
 
-    /// Encode the framebuffer as a valid RGBA8 PNG image using stored (uncompressed)
-    /// DEFLATE blocks inside a zlib stream. Zero external dependencies.
+    /// Blend a coverage bitmap (8-bit alpha mask) using `color`. Clips once per glyph.
+    pub fn blit_coverage(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        pitch: usize,
+        coverage: &[u8],
+        color: Color,
+    ) {
+        if w <= 0 || h <= 0 || color.a == 0 || coverage.is_empty() {
+            return;
+        }
+        let fb_w = self.width as i32;
+        let fb_h = self.height as i32;
+        let mut src_x0 = 0;
+        let mut src_y0 = 0;
+        let mut dst_x0 = x;
+        let mut dst_y0 = y;
+        let mut dst_x1 = x.saturating_add(w);
+        let mut dst_y1 = y.saturating_add(h);
+        if dst_x0 < 0 {
+            src_x0 = -dst_x0;
+            dst_x0 = 0;
+        }
+        if dst_y0 < 0 {
+            src_y0 = -dst_y0;
+            dst_y0 = 0;
+        }
+        if dst_x1 > fb_w {
+            dst_x1 = fb_w;
+        }
+        if dst_y1 > fb_h {
+            dst_y1 = fb_h;
+        }
+        if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+            return;
+        }
+
+        let copy_w = (dst_x1 - dst_x0) as usize;
+        for row in 0..(dst_y1 - dst_y0) {
+            let src_row = (src_y0 + row) as usize;
+            let src_off = src_row.saturating_mul(pitch).saturating_add(src_x0 as usize);
+            if src_off >= coverage.len() {
+                break;
+            }
+            let avail = coverage.len() - src_off;
+            let n = copy_w.min(avail);
+            let dst_y = (dst_y0 + row) as usize;
+            for col in 0..n {
+                let cov = coverage[src_off + col];
+                if cov == 0 {
+                    continue;
+                }
+                let alpha = ((color.a as u16 * cov as u16) / 255) as u8;
+                if alpha == 0 {
+                    continue;
+                }
+                let px = dst_x0 as usize + col;
+                let idx = (dst_y * self.width as usize + px) * 4;
+                if alpha == 255 {
+                    self.pixels[idx] = color.r;
+                    self.pixels[idx + 1] = color.g;
+                    self.pixels[idx + 2] = color.b;
+                    self.pixels[idx + 3] = 255;
+                } else {
+                    self.blend_pixel_at(idx, color.r, color.g, color.b, alpha);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn blend_pixel_at(&mut self, idx: usize, r: u8, g: u8, b: u8, a: u8) {
+        let sa = a as u32;
+        let inv_sa = 255 - sa;
+        let da = self.pixels[idx + 3] as u32;
+        let out_a = sa + (da * inv_sa + 127) / 255;
+        if out_a == 0 {
+            self.pixels[idx] = 0;
+            self.pixels[idx + 1] = 0;
+            self.pixels[idx + 2] = 0;
+            self.pixels[idx + 3] = 0;
+            return;
+        }
+        let blend = |sc: u8, dc: u8| -> u8 {
+            let num = (sc as u32) * sa * 255 + (dc as u32) * da * inv_sa;
+            let den = out_a * 255;
+            ((num + den / 2) / den).min(255) as u8
+        };
+        self.pixels[idx] = blend(r, self.pixels[idx]);
+        self.pixels[idx + 1] = blend(g, self.pixels[idx + 1]);
+        self.pixels[idx + 2] = blend(b, self.pixels[idx + 2]);
+        self.pixels[idx + 3] = out_a.min(255) as u8;
+    }
+
+    /// Encode the framebuffer as a valid RGBA8 PNG image.
+    /// Scanlines use the Sub filter and zlib (libz) compression at a fast level.
     pub fn to_png(&self) -> Vec<u8> {
-        // 8-byte PNG signature
         const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
         let row_bytes = (self.width as usize) * 4;
         let raw_len = (self.height as usize) * (1 + row_bytes);
 
-        // Build filtered scanlines (filter type 0 = None for every row).
-        let mut raw = Vec::with_capacity(raw_len);
+        // Filter type 1 (Sub) with bpp=4: each byte minus the same channel 4 bytes left.
+        let mut raw = vec![0u8; raw_len];
         for y in 0..(self.height as usize) {
-            raw.push(0); // Filter: None
-            let start = y * row_bytes;
-            raw.extend_from_slice(&self.pixels[start..start + row_bytes]);
+            let dst_row = y * (1 + row_bytes);
+            raw[dst_row] = 1; // Filter: Sub
+            let src = y * row_bytes;
+            let src_row = &self.pixels[src..src + row_bytes];
+            let dst = &mut raw[dst_row + 1..dst_row + 1 + row_bytes];
+            for i in 0..row_bytes {
+                let left = if i >= 4 { src_row[i - 4] } else { 0 };
+                dst[i] = src_row[i].wrapping_sub(left);
+            }
         }
 
-        let zlib = zlib_store(&raw);
+        let zlib = zlib_compress(&raw);
 
-        // Estimate output size: sig + IHDR(25) + IDAT(12 + zlib) + IEND(12)
         let mut out = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
         out.extend_from_slice(&SIGNATURE);
 
-        // IHDR chunk
         let mut ihdr = [0u8; 13];
         ihdr[0..4].copy_from_slice(&self.width.to_be_bytes());
         ihdr[4..8].copy_from_slice(&self.height.to_be_bytes());
@@ -365,13 +493,8 @@ impl Framebuffer {
         ihdr[11] = 0; // filter: adaptive (0)
         ihdr[12] = 0; // interlace: none
         write_png_chunk(&mut out, b"IHDR", &ihdr);
-
-        // IDAT chunk
         write_png_chunk(&mut out, b"IDAT", &zlib);
-
-        // IEND chunk
         write_png_chunk(&mut out, b"IEND", &[]);
-
         out
     }
 }
@@ -461,79 +584,56 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
 
-    let mut crc = crc32_update(0xFFFF_FFFF, chunk_type);
-    crc = crc32_update(crc, data);
-    crc ^= 0xFFFF_FFFF;
+    let crc = zlib_crc32(zlib_crc32(0, chunk_type), data);
     out.extend_from_slice(&crc.to_be_bytes());
-}
-
-/// IEEE 802.3 CRC-32 update (polynomial 0xEDB88320, reflected).
-pub(crate) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    crc
 }
 
 /// Compute full IEEE 802.3 CRC-32 checksum.
 #[cfg(test)]
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
-    crc32_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
+    zlib_crc32(0, bytes)
 }
 
-/// Compute zlib Adler-32 checksum (mod 65521).
-pub(crate) fn adler32(bytes: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65521;
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in bytes {
-        a = (a + byte as u32) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
-    (b << 16) | a
-}
-
-/// Wrap `data` in a valid zlib stream using uncompressed (stored) DEFLATE blocks.
-/// Max stored block payload is 65535 bytes.
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let block_count = if data.is_empty() {
-        1
-    } else {
-        (data.len() + 65534) / 65535
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let bound = unsafe { compressBound(data.len() as c_ulong) } as usize;
+    let mut out = vec![0u8; bound.max(64)];
+    let mut dest_len = out.len() as c_ulong;
+    let rc = unsafe {
+        compress2(
+            out.as_mut_ptr(),
+            &mut dest_len,
+            data.as_ptr(),
+            data.len() as c_ulong,
+            Z_BEST_SPEED,
+        )
     };
-    let mut out = Vec::with_capacity(2 + block_count * 5 + data.len() + 4);
+    assert_eq!(rc, Z_OK, "zlib compress2 failed");
+    out.truncate(dest_len as usize);
+    out
+}
 
-    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits valid: 0x7801 % 31 == 0)
-    out.push(0x78);
-    out.push(0x01);
-
-    if data.is_empty() {
-        // Single empty final stored block.
-        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    } else {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let remaining = data.len() - offset;
-            let chunk_len = remaining.min(65535);
-            let is_final = offset + chunk_len == data.len();
-
-            out.push(if is_final { 0x01 } else { 0x00 }); // BFINAL | BTYPE=00
-            let len16 = chunk_len as u16;
-            let nlen16 = !len16;
-            out.extend_from_slice(&len16.to_le_bytes());
-            out.extend_from_slice(&nlen16.to_le_bytes());
-            out.extend_from_slice(&data[offset..offset + chunk_len]);
-            offset += chunk_len;
-        }
+/// Inflate a zlib stream. Used by unit tests to round-trip PNG IDAT payloads.
+#[cfg(test)]
+pub(crate) fn zlib_decompress(input: &[u8], expected_len: usize) -> Vec<u8> {
+    extern "C" {
+        fn uncompress(
+            dest: *mut u8,
+            dest_len: *mut c_ulong,
+            source: *const u8,
+            source_len: c_ulong,
+        ) -> c_int;
     }
-
-    let checksum = adler32(data);
-    out.extend_from_slice(&checksum.to_be_bytes());
+    let mut out = vec![0u8; expected_len];
+    let mut dest_len = expected_len as c_ulong;
+    let rc = unsafe {
+        uncompress(
+            out.as_mut_ptr(),
+            &mut dest_len,
+            input.as_ptr(),
+            input.len() as c_ulong,
+        )
+    };
+    assert_eq!(rc, Z_OK, "zlib uncompress failed");
+    out.truncate(dest_len as usize);
     out
 }

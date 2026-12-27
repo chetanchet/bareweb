@@ -1,4 +1,6 @@
 fn main() {
+    println!("cargo:rustc-link-lib=z");
+
     if std::env::var("CARGO_FEATURE_VISUAL").is_err() {
         return;
     }
@@ -9,7 +11,6 @@ fn main() {
     println!("cargo:rustc-link-lib=fontconfig");
     println!("cargo:rustc-link-lib=png");
     println!("cargo:rustc-link-lib=jpeg");
-    println!("cargo:rustc-link-lib=z");
 }
 
 fn cc_compile() {

@@ -6,8 +6,8 @@ use bareweb_dom::{Document, NodeId, NodeKind};
 use bareweb_net::{HttpClient, NetError};
 
 use crate::ffi::{
-    bw_call, bw_eval, bw_eval_flag_global, bw_free_context, bw_free_runtime, bw_free_value,
-    bw_get_global_object, bw_get_property_str, bw_is_exception, bw_is_job_pending,
+    bw_call, bw_eval, bw_eval_compiled, bw_eval_flag_global, bw_free_context, bw_free_runtime,
+    bw_free_value, bw_get_global_object, bw_get_property_str, bw_is_exception, bw_is_job_pending,
     bw_execute_pending_job, bw_memory_used_bytes, bw_new_bool, bw_new_context, bw_new_int32,
     bw_new_runtime, bw_set_interrupt_handler, bw_set_max_stack_size, bw_set_memory_limit,
     bw_set_runtime_opaque, bw_to_bool, bw_undefined, js_str, js_to_string_lossy,
@@ -20,6 +20,7 @@ use crate::host::{
 use crate::{JsConfig, JsError, JsStats};
 
 const BOOTSTRAP_JS: &str = include_str!("bootstrap.js");
+const BOOTSTRAP_BC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.bc"));
 
 pub struct JsRuntime {
     config: JsConfig,
@@ -97,14 +98,18 @@ impl JsRuntime {
             self.ctx = ctx;
             self.reset_deadline();
 
-            let fname = CStr::from_bytes_with_nul_unchecked(b"bareweb:bootstrap\0");
-            let factory = bw_eval(
-                ctx,
-                BOOTSTRAP_JS.as_ptr().cast(),
-                BOOTSTRAP_JS.len(),
-                fname.as_ptr(),
-                bw_eval_flag_global(),
-            );
+            let mut factory = bw_eval_compiled(ctx, BOOTSTRAP_BC.as_ptr(), BOOTSTRAP_BC.len());
+            if bw_is_exception(factory) != 0 {
+                let _ = take_exception_string(ctx);
+                let fname = CStr::from_bytes_with_nul_unchecked(b"bareweb:bootstrap\0");
+                factory = bw_eval(
+                    ctx,
+                    BOOTSTRAP_JS.as_ptr().cast(),
+                    BOOTSTRAP_JS.len(),
+                    fname.as_ptr(),
+                    bw_eval_flag_global(),
+                );
+            }
             if bw_is_exception(factory) != 0 {
                 let err = self.classify_exception(ctx);
                 self.free_context();

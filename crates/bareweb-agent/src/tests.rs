@@ -671,7 +671,8 @@ fn visual_session_fetches_and_renders_local_png() {
     session
         .navigate(&format!("file://{}", html_path))
         .unwrap();
-    let layout = session.layout.as_ref().unwrap();
+    session.ensure_layout().unwrap();
+    let layout = session.layout.clone().unwrap();
     assert!(layout.commands.iter().any(|c| matches!(
         c,
         bareweb_layout::RenderCommand::BlitImage { w, h, .. } if *w == 12 && *h == 8
@@ -679,7 +680,7 @@ fn visual_session_fetches_and_renders_local_png() {
     let bytes = session.render_screenshot_bytes("png", false).unwrap();
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     let fb = bareweb_layout::render_layout(
-        layout,
+        &layout,
         0,
         bareweb_dom::Color { r: 255, g: 255, b: 255, a: 255 },
     );

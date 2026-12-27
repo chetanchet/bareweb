@@ -1876,7 +1876,9 @@ pub fn layout_document_with_images(
 /// Rasterize a [`LayoutResult`] scrolled vertically by `scroll_y` pixels into an RGBA8 [`Framebuffer`].
 pub fn render_layout(layout: &LayoutResult, scroll_y: i32, bg: Color) -> Framebuffer {
     let mut fb = Framebuffer::new(layout.width, layout.height);
-    fb.clear(bg);
+    if bg.r != 255 || bg.g != 255 || bg.b != 255 || bg.a != 255 {
+        fb.clear(bg);
+    }
 
     for cmd in &layout.commands {
         match cmd {

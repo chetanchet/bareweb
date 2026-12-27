@@ -647,3 +647,44 @@ fn privacy_and_compat_profiles_set_network_policy() {
     assert_eq!(resp.text(), "ok");
     assert_eq!(client.stats.stripped_params, 0);
 }
+
+#[test]
+fn http11_keep_alive_reuses_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let handle = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        for i in 0..2 {
+            let req = read_http_request(&mut sock);
+            assert!(
+                req.to_ascii_lowercase().contains("connection: keep-alive"),
+                "req={}",
+                req
+            );
+            let body = format!("n={i}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        }
+    });
+
+    let mut policy = PrivacyPolicy::default();
+    policy.allow_http = true;
+    policy.https_only = false;
+    policy.allow_local_http = true;
+    let mut client = HttpClient::new(policy);
+    let r1 = client.get(&format!("{}/a", base)).unwrap();
+    let r2 = client.get(&format!("{}/b", base)).unwrap();
+    handle.join().unwrap();
+    assert_eq!(r1.text(), "n=0");
+    assert_eq!(r2.text(), "n=1");
+    assert_eq!(
+        client.connections_opened, 1,
+        "keep-alive should reuse the first TCP connection"
+    );
+}

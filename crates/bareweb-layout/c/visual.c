@@ -1,5 +1,6 @@
 /* System-library visual backend for bareweb `--features visual`.
  * FreeType + Fontconfig for fonts; libpng + libjpeg for images.
+ * Glyph bitmaps are cached so layout metrics and painting do not re-rasterize.
  * No crates.io dependencies.
  */
 
@@ -14,10 +15,30 @@
 #include <png.h>
 #include <jpeglib.h>
 #include <setjmp.h>
+#include <unistd.h>
 
 static FT_Library g_ft;
 static int g_ready = 0;
 static FT_Face g_faces[6]; /* 3 families x {regular,bold} */
+static unsigned g_face_px[6];
+
+#define GLYPH_CACHE_CAP 2048
+
+typedef struct {
+    int slot;
+    unsigned px;
+    uint32_t cp;
+    int width;
+    int rows;
+    int left;
+    int top;
+    int advance;
+    int pitch;
+    unsigned char *cov;
+} CachedGlyph;
+
+static CachedGlyph g_glyphs[GLYPH_CACHE_CAP];
+static int g_glyph_count = 0;
 
 static const char *family_name(int family) {
     switch (family) {
@@ -32,10 +53,26 @@ static int face_slot(int family, int bold) {
     return family * 2 + (bold ? 1 : 0);
 }
 
-static int load_face(int family, int bold) {
-    int slot = face_slot(family, bold);
-    if (g_faces[slot]) return 1;
+static const char *direct_font_path(int family, int bold) {
+    static const char *paths[][2] = {
+        {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"},
+        {"/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"},
+        {"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"},
+    };
+    if (family < 0 || family > 2) family = 0;
+    const char *p = paths[family][bold ? 1 : 0];
+    if (access(p, R_OK) == 0) return p;
+    /* Regular fallbacks if a bold/serif/mono file is missing. */
+    if (access(paths[family][0], R_OK) == 0) return paths[family][0];
+    if (access(paths[0][bold ? 1 : 0], R_OK) == 0) return paths[0][bold ? 1 : 0];
+    if (access(paths[0][0], R_OK) == 0) return paths[0][0];
+    return NULL;
+}
 
+static int load_face_from_fontconfig(int family, int bold, FT_Face *out) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return 0;
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family_name(family));
@@ -59,13 +96,32 @@ static int load_face(int family, int bold) {
     FT_Error err = FT_New_Face(g_ft, (const char *)file, 0, &face);
     FcPatternDestroy(match);
     if (err || !face) return 0;
+    *out = face;
+    return 1;
+}
+
+static int load_face(int family, int bold) {
+    int slot = face_slot(family, bold);
+    if (g_faces[slot]) return 1;
+
+    const char *direct = direct_font_path(family, bold);
+    if (direct) {
+        FT_Face face = NULL;
+        if (!FT_New_Face(g_ft, direct, 0, &face) && face) {
+            g_faces[slot] = face;
+            return 1;
+        }
+    }
+
+    if (!FcInit()) return 0;
+    FT_Face face = NULL;
+    if (!load_face_from_fontconfig(family, bold, &face)) return 0;
     g_faces[slot] = face;
     return 1;
 }
 
 int bw_visual_init(void) {
     if (g_ready) return 1;
-    if (!FcInit()) return 0;
     if (FT_Init_FreeType(&g_ft)) return 0;
     /* Probe the default sans face so callers can fall back immediately. */
     if (!load_face(0, 0)) return 0;
@@ -102,30 +158,85 @@ static uint32_t next_codepoint(const char **p) {
     return cp;
 }
 
-static FT_Face sized_face(int family, int bold, float size_px) {
+static FT_Face sized_face(int family, int bold, float size_px, int *out_slot) {
     if (!bw_visual_init()) return NULL;
     if (!load_face(family, bold) && !load_face(0, 0)) return NULL;
-    FT_Face face = g_faces[face_slot(family, bold)];
-    if (!face) face = g_faces[0];
+    int slot = face_slot(family, bold);
+    FT_Face face = g_faces[slot];
+    if (!face) {
+        slot = 0;
+        face = g_faces[0];
+    }
     if (!face) return NULL;
     unsigned px = (unsigned)(size_px < 1.0f ? 1.0f : size_px + 0.5f);
-    if (FT_Set_Pixel_Sizes(face, 0, px)) return NULL;
+    if (g_face_px[slot] != px) {
+        if (FT_Set_Pixel_Sizes(face, 0, px)) return NULL;
+        g_face_px[slot] = px;
+    }
+    if (out_slot) *out_slot = slot;
     return face;
+}
+
+static CachedGlyph *lookup_glyph(int slot, unsigned px, uint32_t cp) {
+    for (int i = 0; i < g_glyph_count; i++) {
+        CachedGlyph *g = &g_glyphs[i];
+        if (g->slot == slot && g->px == px && g->cp == cp) return g;
+    }
+    return NULL;
+}
+
+static CachedGlyph *cache_glyph(FT_Face face, int slot, unsigned px, uint32_t cp) {
+    CachedGlyph *hit = lookup_glyph(slot, px, cp);
+    if (hit) return hit;
+
+    if (FT_Load_Char(face, cp, FT_LOAD_RENDER)) {
+        if (cp != (uint32_t)'?' && FT_Load_Char(face, '?', FT_LOAD_RENDER)) {
+            return NULL;
+        }
+        if (cp == (uint32_t)'?') return NULL;
+    }
+
+    if (g_glyph_count >= GLYPH_CACHE_CAP) {
+        /* Simple eviction: drop the oldest cached bitmap. */
+        free(g_glyphs[0].cov);
+        memmove(&g_glyphs[0], &g_glyphs[1], sizeof(CachedGlyph) * (GLYPH_CACHE_CAP - 1));
+        g_glyph_count = GLYPH_CACHE_CAP - 1;
+    }
+
+    FT_GlyphSlot gs = face->glyph;
+    CachedGlyph *g = &g_glyphs[g_glyph_count++];
+    memset(g, 0, sizeof(*g));
+    g->slot = slot;
+    g->px = px;
+    g->cp = cp;
+    g->width = (int)gs->bitmap.width;
+    g->rows = (int)gs->bitmap.rows;
+    g->left = gs->bitmap_left;
+    g->top = gs->bitmap_top;
+    g->advance = (int)(gs->advance.x >> 6);
+    g->pitch = gs->bitmap.pitch < 0 ? -gs->bitmap.pitch : gs->bitmap.pitch;
+    if (gs->bitmap.buffer && g->width > 0 && g->rows > 0 && g->pitch > 0) {
+        size_t nbytes = (size_t)g->pitch * (size_t)g->rows;
+        g->cov = (unsigned char *)malloc(nbytes);
+        if (g->cov) memcpy(g->cov, gs->bitmap.buffer, nbytes);
+    }
+    return g;
 }
 
 int bw_text_metrics(const char *utf8, float size_px, int bold, int family,
                     int *out_w, int *out_h, int *out_ascent) {
-    FT_Face face = sized_face(family, bold, size_px);
+    int slot = 0;
+    FT_Face face = sized_face(family, bold, size_px, &slot);
     if (!face || !utf8) return 0;
+    unsigned px = g_face_px[slot];
     int width = 0;
     const char *p = utf8;
     while (*p) {
         uint32_t cp = next_codepoint(&p);
         if (cp == '\n' || cp == '\r') continue;
-        if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT)) {
-            if (FT_Load_Char(face, '?', FT_LOAD_DEFAULT)) continue;
-        }
-        width += (int)(face->glyph->advance.x >> 6);
+        CachedGlyph *g = cache_glyph(face, slot, px, cp);
+        if (!g) continue;
+        width += g->advance;
     }
     int height = (int)(face->size->metrics.height >> 6);
     int ascent = (int)(face->size->metrics.ascender >> 6);
@@ -142,25 +253,24 @@ typedef void (*bw_glyph_cb)(int x, int y, int w, int h, int pitch,
 
 int bw_draw_text(const char *utf8, float size_px, int bold, int family,
                  int origin_x, int origin_y, bw_glyph_cb cb, void *user) {
-    FT_Face face = sized_face(family, bold, size_px);
+    int slot = 0;
+    FT_Face face = sized_face(family, bold, size_px, &slot);
     if (!face || !utf8 || !cb) return 0;
+    unsigned px = g_face_px[slot];
     int ascent = (int)(face->size->metrics.ascender >> 6);
     int pen_x = origin_x;
     const char *p = utf8;
     while (*p) {
         uint32_t cp = next_codepoint(&p);
         if (cp == '\n' || cp == '\r') continue;
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER)) {
-            if (FT_Load_Char(face, '?', FT_LOAD_RENDER)) continue;
+        CachedGlyph *g = cache_glyph(face, slot, px, cp);
+        if (!g) continue;
+        int gx = pen_x + g->left;
+        int gy = origin_y + ascent - g->top;
+        if (g->cov && g->width > 0 && g->rows > 0) {
+            cb(gx, gy, g->width, g->rows, g->pitch, g->cov, user);
         }
-        FT_GlyphSlot g = face->glyph;
-        int gx = pen_x + g->bitmap_left;
-        int gy = origin_y + ascent - g->bitmap_top;
-        if (g->bitmap.buffer && g->bitmap.width > 0 && g->bitmap.rows > 0) {
-            cb(gx, gy, (int)g->bitmap.width, (int)g->bitmap.rows,
-               g->bitmap.pitch, g->bitmap.buffer, user);
-        }
-        pen_x += (int)(g->advance.x >> 6);
+        pen_x += g->advance;
     }
     return 1;
 }
