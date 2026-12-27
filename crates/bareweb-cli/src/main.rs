@@ -16,16 +16,13 @@ use render::{format_dump, format_stats, save_screenshot_with_chrome};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn build_session(opts: &Options) -> Result<BrowserSession, String> {
-    let mut cfg = SessionConfig::default();
+    let mut cfg = SessionConfig::for_profile(opts.profile);
     cfg.viewport = (opts.viewport_w, opts.viewport_h);
     cfg.fetch_stylesheets = opts.fetch_css;
     cfg.allow_http = opts.allow_http;
     cfg.https_only = !opts.allow_http;
     cfg.allow_local_http = true;
     cfg.block_trackers = opts.block_trackers;
-    cfg.strip_tracking_params = true;
-    cfg.block_third_party_cookies = true;
-    cfg.send_dnt_gpc = true;
     cfg.timeout_secs = opts.timeout_secs;
     cfg.max_response_bytes = opts.max_bytes;
     cfg.enable_js = opts.enable_js;

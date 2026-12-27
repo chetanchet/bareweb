@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{NetError, Result};
+use crate::profile::{RuntimeProfile, COMPAT_USER_AGENT, PRIVACY_USER_AGENT};
 use crate::url::Url;
 
 /// Built-in tracker, telemetry, analytics, ad-network, and fingerprinting domains.
@@ -200,6 +201,7 @@ pub const TRACKING_QUERY_PARAMS: &[&str] = &[
 /// Privacy configuration for `HttpClient`.
 #[derive(Debug, Clone)]
 pub struct PrivacyPolicy {
+    pub profile: RuntimeProfile,
     pub block_trackers: bool,
     pub strip_tracking_params: bool,
     pub https_only: bool,
@@ -216,24 +218,47 @@ pub struct PrivacyPolicy {
 
 impl Default for PrivacyPolicy {
     fn default() -> Self {
-        Self {
-            block_trackers: true,
-            strip_tracking_params: true,
-            https_only: true,
-            allow_local_http: true,
-            allow_http: false,
-            block_third_party_cookies: true,
-            send_dnt_gpc: true,
-            max_redirects: 10,
-            max_response_bytes: 8 * 1024 * 1024,
-            timeout_secs: 15,
-            user_agent: "BareWeb/0.1 (Minimal Privacy Browser)".to_string(),
-            custom_blocked_domains: Vec::new(),
-        }
+        Self::for_profile(RuntimeProfile::Privacy)
     }
 }
 
 impl PrivacyPolicy {
+    /// Build a policy for the given runtime profile.
+    pub fn for_profile(profile: RuntimeProfile) -> Self {
+        match profile {
+            RuntimeProfile::Privacy => Self {
+                profile,
+                block_trackers: true,
+                strip_tracking_params: true,
+                https_only: true,
+                allow_local_http: true,
+                allow_http: false,
+                block_third_party_cookies: true,
+                send_dnt_gpc: true,
+                max_redirects: 10,
+                max_response_bytes: 8 * 1024 * 1024,
+                timeout_secs: 15,
+                user_agent: PRIVACY_USER_AGENT.to_string(),
+                custom_blocked_domains: Vec::new(),
+            },
+            RuntimeProfile::Compat => Self {
+                profile,
+                block_trackers: false,
+                strip_tracking_params: false,
+                https_only: false,
+                allow_local_http: true,
+                allow_http: true,
+                block_third_party_cookies: false,
+                send_dnt_gpc: false,
+                max_redirects: 10,
+                max_response_bytes: 8 * 1024 * 1024,
+                timeout_secs: 15,
+                user_agent: COMPAT_USER_AGENT.to_string(),
+                custom_blocked_domains: Vec::new(),
+            },
+        }
+    }
+
     pub fn add_blocked_domain(&mut self, domain: &str) {
         let normalized = normalize_domain(domain);
         if !normalized.is_empty() && !self.custom_blocked_domains.contains(&normalized) {

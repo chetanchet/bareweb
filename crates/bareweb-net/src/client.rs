@@ -4,7 +4,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::charset::decode_text;
 use crate::cookies::CookieJar;
+use crate::decompress::{decode_content_encoding, ACCEPT_ENCODING};
 use crate::error::{NetError, Result};
 use crate::privacy::{PrivacyPolicy, PrivacyStats};
 use crate::tls;
@@ -31,7 +33,7 @@ impl Response {
     }
 
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        decode_text(&self.body, &self.content_type)
     }
 }
 
@@ -248,12 +250,13 @@ impl HttpClient {
                 .header("content-type")
                 .unwrap_or("application/octet-stream")
                 .to_string();
+            let body = decode_response_body(&resp, self.policy.max_response_bytes)?;
 
             return Ok(Response {
                 url: current_url.to_string(),
                 status: resp.status,
                 headers: resp.headers,
-                body: resp.body,
+                body,
                 content_type,
                 is_tls,
                 was_upgraded_https,
@@ -402,11 +405,12 @@ impl HttpClient {
         // Build HTTP/1.1 request.
         let mut req = String::with_capacity(256);
         req.push_str(&format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.5\r\nAccept-Encoding: {}\r\nConnection: close\r\n",
             method,
             url.request_target(),
             url.host_header(),
             sanitize_header_value(&self.policy.user_agent),
+            ACCEPT_ENCODING,
         ));
         if self.policy.send_dnt_gpc {
             req.push_str("DNT: 1\r\nSec-GPC: 1\r\n");
@@ -670,6 +674,17 @@ fn read_to_eof_limited<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<
     Ok(out)
 }
 
+fn decode_response_body(resp: &RawResponse, max_bytes: usize) -> Result<Vec<u8>> {
+    let encoding = resp.header("content-encoding").unwrap_or("").trim();
+    if encoding.is_empty() {
+        if resp.body.len() > max_bytes {
+            return Err(NetError::ResponseTooLarge(max_bytes));
+        }
+        return Ok(resp.body.clone());
+    }
+    decode_content_encoding(encoding, &resp.body, max_bytes)
+}
+
 fn sanitize_header_value(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect()
 }
@@ -681,9 +696,9 @@ fn guess_content_type(path: &Path) -> &'static str {
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("html") | Some("htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("txt") | Some("md") => "text/plain; charset=utf-8",
+        Some("html") | Some("htm") => "text/html",
+        Some("css") => "text/css",
+        Some("txt") | Some("md") => "text/plain",
         Some("json") => "application/json; charset=utf-8",
         Some("xml") => "application/xml; charset=utf-8",
         Some("svg") => "image/svg+xml",
