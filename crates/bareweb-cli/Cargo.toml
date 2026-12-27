@@ -14,3 +14,6 @@ bareweb-net = { path = "../bareweb-net" }
 bareweb-dom = { path = "../bareweb-dom" }
 bareweb-layout = { path = "../bareweb-layout" }
 bareweb-agent = { path = "../bareweb-agent" }
+
+[features]
+visual = ["bareweb-agent/visual", "bareweb-layout/visual"]

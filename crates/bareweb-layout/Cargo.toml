@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 bareweb-dom = { path = "../bareweb-dom" }
+
+[features]
+visual = []

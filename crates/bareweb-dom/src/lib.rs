@@ -3,7 +3,10 @@ pub mod dom;
 pub mod extract;
 pub mod html;
 
-pub use css::{apply_styles, parse_color, Color, ComputedStyle, Display, TextAlign};
+pub use css::{
+    apply_styles, parse_color, AlignItems, AlignSelf, Color, ComputedStyle, Display, FlexBasis,
+    FlexDirection, FlexWrap, FontFamily, JustifyContent, TextAlign,
+};
 pub use dom::{Document, Node, NodeId, NodeKind};
 pub use extract::{
     build_form_submission, build_snapshot, encode_form_fields, format_agent_snapshot, resolve_url,

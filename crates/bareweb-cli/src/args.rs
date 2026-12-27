@@ -494,6 +494,8 @@ MODES:
   --headless               Run without interactive UI (implied by headless modes below)
   --dump [FORMAT] <url>    Fetch URL and print text|markdown|json|agent|links to stdout
   --screenshot <path> <url> Render page with chrome bar to .png or .ppm
+                           Default build: 8x16 bitmap font and [img: alt] placeholders
+                           --features visual build: system fonts + decoded PNG/JPEG images
   --agent                  Run JSON-RPC AI-agent loop over stdin/stdout
   --serve <addr>           Run loopback-only HTTP JSON control server for AI agents
   --token <tok>            Require Authorization: Bearer <tok> for --serve
@@ -522,6 +524,11 @@ PROFILE & PRIVACY OPTIONS:
 OTHER:
   -h, --help               Show this help message
   -V, --version            Show version information
+
+BUILD FEATURES:
+  (default)                Zero crates.io deps, ~2 MB binary, bitmap font, image placeholders
+  --features visual        Real TrueType/OpenType fonts (FreeType+Fontconfig) and PNG/JPEG
+                           image decoding via system libraries. Flexbox layout is always on.
 "
 }
 
@@ -739,6 +746,7 @@ mod tests {
         assert!(usage_text().contains("--profile privacy|compat"));
         assert!(usage_text().contains("--no-js"));
         assert!(usage_text().contains("bareweb mcp"));
+        assert!(usage_text().contains("--features visual"));
     }
 
     #[test]
