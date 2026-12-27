@@ -293,6 +293,7 @@ fn is_hidden_node(doc: &Document, id: NodeId) -> bool {
             false
         }
         NodeKind::Comment(_) => true,
+        NodeKind::ShadowRoot { .. } => false,
         _ => false,
     }
 }
@@ -301,28 +302,30 @@ fn extract_node(ctx: &mut ExtractCtx<'_>, id: NodeId) {
     if is_hidden_node(ctx.doc, id) {
         return;
     }
-    let Some(node) = ctx.doc.get(id) else {
+    let Some(kind) = ctx.doc.get(id).map(|n| n.kind.clone()) else {
         return;
     };
-    match &node.kind {
-        NodeKind::Document => {
-            for &child in &node.children {
+    match kind {
+        NodeKind::Document | NodeKind::ShadowRoot { .. } => {
+            let children = ctx.doc.children(id).to_vec();
+            for child in children {
                 extract_node(ctx, child);
             }
         }
         NodeKind::Text(t) => {
             if ctx.in_pre {
-                ctx.text.push_str(t);
-                ctx.md.push_str(t);
+                ctx.text.push_str(&t);
+                ctx.md.push_str(&t);
             } else {
-                append_inline_text(ctx.text, t);
-                append_inline_text(ctx.md, t);
+                append_inline_text(ctx.text, &t);
+                append_inline_text(ctx.md, &t);
             }
         }
         NodeKind::Comment(_) => {}
         NodeKind::Element { tag, computed, .. } => {
             let tag = tag.as_str();
-            let children = &node.children;
+            let children_owned = ctx.doc.composed_children(id);
+            let children = &children_owned;
             let current_form = find_element_form(ctx.doc, id, ctx.form_stack.last().copied());
 
             match tag {
@@ -942,7 +945,7 @@ pub fn build_form_submission(
 
 fn extract_forms(doc: &Document, base_url: &str) -> Vec<FormInfo> {
     let mut forms = Vec::new();
-    for form_id in doc.find_all_by_tag("form") {
+    for form_id in doc.find_all_by_tag_composed("form") {
         let action_raw = doc.attr(form_id, "action").unwrap_or("").trim();
         let action = if action_raw.is_empty() {
             base_url.to_string()
@@ -1078,7 +1081,7 @@ fn collect_form_fields(doc: &Document, form_id: NodeId) -> Vec<FormField> {
 fn find_element_form(doc: &Document, node_id: NodeId, stack_form: Option<NodeId>) -> Option<NodeId> {
     if let Some(explicit) = doc.attr(node_id, "form") {
         if let Some(fid) = doc
-            .find_all_by_tag("form")
+            .find_all_by_tag_composed("form")
             .into_iter()
             .find(|&f| doc.attr(f, "id") == Some(explicit))
         {
@@ -1281,5 +1284,24 @@ mod tests {
         assert_eq!(method, "GET");
         assert_eq!(url, "https://docs.example.org/v2/go");
         assert_eq!(fields, vec![("color".to_string(), "Blue".to_string())]);
+    }
+
+    #[test]
+    fn snapshot_includes_open_shadow_form() {
+        let mut doc = parse_html(r#"<html><body><div id="host"></div></body></html>"#);
+        let host = doc.query_selector("#host").unwrap();
+        let sr = doc
+            .attach_shadow(host, crate::dom::ShadowMode::Open)
+            .unwrap();
+        doc.set_inner_html(
+            sr,
+            r#"<form action="/go" method="post"><input name="user"><button type="submit">Send</button></form>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        let snap = build_snapshot(&doc, "https://example.com/");
+        assert_eq!(snap.forms.len(), 1);
+        assert!(snap.elements.iter().any(|e| e.name.as_deref() == Some("user")));
+        assert!(snap.elements.iter().any(|e| e.tag == "button"));
+        assert!(snap.text.contains("Send"));
     }
 }

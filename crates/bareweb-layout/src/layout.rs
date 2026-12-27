@@ -264,7 +264,7 @@ impl<'a> Layouter<'a> {
         cursor_y: &mut i32,
         inherited: &TextStyle,
     ) {
-        let children: Vec<NodeId> = self.doc.children(parent).to_vec();
+        let children: Vec<NodeId> = self.doc.composed_children(parent);
         let (flow_x, flow_w) = self.flow_box(x, avail_w, *cursor_y);
         let mut inline_ctx = InlineCursor::new(flow_x, flow_w, *cursor_y, inherited.align);
 
@@ -277,7 +277,7 @@ impl<'a> Layouter<'a> {
                 NodeKind::Text(text) => {
                     inline_ctx.push_text(text, inherited, inherited.active_link, self);
                 }
-                NodeKind::Document => {
+                NodeKind::Document | NodeKind::ShadowRoot { .. } => {
                     inline_ctx.flush_all(self, cursor_y);
                     self.layout_children(child_id, x, avail_w, cursor_y, inherited);
                     inline_ctx.reset(*cursor_y);
@@ -464,7 +464,7 @@ impl<'a> Layouter<'a> {
         style: &TextStyle,
         hit_node: Option<NodeId>,
     ) {
-        let children: Vec<NodeId> = self.doc.children(node_id).to_vec();
+        let children: Vec<NodeId> = self.doc.composed_children(node_id);
         for cid in children {
             let Some(node) = self.doc.get(cid) else {
                 continue;
@@ -474,7 +474,7 @@ impl<'a> Layouter<'a> {
                 NodeKind::Text(text) => {
                     inline_ctx.push_text(text, style, hit_node, self);
                 }
-                NodeKind::Document => {
+                NodeKind::Document | NodeKind::ShadowRoot { .. } => {
                     self.collect_inline_element(cid, inline_ctx, style, hit_node);
                 }
                 NodeKind::Element { tag, computed, .. } => {
@@ -1430,14 +1430,14 @@ impl<'a> Layouter<'a> {
             pending.clear();
         };
 
-        for &cid in self.doc.children(parent) {
+        for cid in self.doc.composed_children(parent) {
             let Some(node) = self.doc.get(cid) else {
                 continue;
             };
             match &node.kind {
                 NodeKind::Comment(_) => {}
                 NodeKind::Text(t) => pending_text.push_str(t),
-                NodeKind::Document => {}
+                NodeKind::Document | NodeKind::ShadowRoot { .. } => {}
                 NodeKind::Element { tag, computed, .. } => {
                     if is_skipped_element(tag, computed) {
                         continue;
@@ -1644,11 +1644,11 @@ impl<'a> Layouter<'a> {
                 if matches!(tag.as_str(), "script" | "style") {
                     return;
                 }
-                for &cid in self.doc.children(node_id) {
+                for cid in self.doc.composed_children(node_id) {
                     self.collect_plain_text_rec(cid, out);
                 }
             }
-            NodeKind::Document => {
+            NodeKind::Document | NodeKind::ShadowRoot { .. } => {
                 for &cid in self.doc.children(node_id) {
                     self.collect_plain_text_rec(cid, out);
                 }

@@ -689,3 +689,257 @@ fn visual_session_fetches_and_renders_local_png() {
     let _ = fs::remove_file(&png_path);
     let _ = fs::remove_file(&html_path);
 }
+
+fn spawn_reliability_site() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind reliability server");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let handle = thread::spawn(move || {
+        for stream_res in listener.incoming().take(40) {
+            let Ok(mut stream) = stream_res else { break };
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break usize::MAX,
+                    Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if header_end == usize::MAX {
+                continue;
+            }
+            let header_str = String::from_utf8_lossy(&req_bytes[..header_end]).into_owned();
+            let content_length = header_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while req_bytes.len() < header_end + 4 + content_length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let first_line = header_str.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+
+            let (status, content_type, body) = match (method, path) {
+                ("GET", "/module") => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r##"<!doctype html><html><head><title>Module</title></head><body>
+<button id="inc" type="button">Increment</button>
+<span id="count">0</span>
+<script type="module">
+  import { wire } from "./counter.js";
+  wire();
+</script>
+</body></html>"##
+                        .to_string(),
+                ),
+                ("GET", "/counter.js") => (
+                    "200 OK",
+                    "application/javascript",
+                    r##"export function wire() {
+  const btn = document.querySelector("#inc");
+  const out = document.querySelector("#count");
+  btn.addEventListener("click", () => {
+    out.textContent = String(Number(out.textContent || "0") + 1);
+  });
+}"##
+                    .to_string(),
+                ),
+                ("GET", "/shadow") => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r##"<!doctype html><html><head><title>Shadow Form</title></head><body>
+<div id="host"></div>
+<script>
+  const host = document.getElementById("host");
+  const root = host.attachShadow({ mode: "open" });
+  root.innerHTML = '<form action="/shadow-ok" method="POST"><input name="user" placeholder="User"><button type="submit">Send</button></form>';
+</script>
+</body></html>"##
+                        .to_string(),
+                ),
+                ("POST", "/shadow-ok") => (
+                    "200 OK",
+                    "text/html",
+                    "<html><head><title>Shadow Submitted</title></head><body>shadow-ok</body></html>"
+                        .to_string(),
+                ),
+                ("GET", "/conflict-form") => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r##"<!doctype html><html><head><title>Conflict Form</title></head><body>
+<form action="/reject" method="POST">
+  <input name="user" value="alice">
+  <button type="submit">Send</button>
+</form>
+</body></html>"##
+                        .to_string(),
+                ),
+                ("POST", "/reject") => (
+                    "409 Conflict",
+                    "text/html",
+                    "<html><head><title>Rejected</title></head><body>already exists</body></html>"
+                        .to_string(),
+                ),
+                ("GET", "/throw") => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r##"<!doctype html><html><body>
+<button id="boom" type="button">Boom</button>
+<script>
+  document.getElementById("boom").addEventListener("click", () => { throw new Error("click exploded"); });
+</script>
+</body></html>"##
+                        .to_string(),
+                ),
+                _ => (
+                    "404 Not Found",
+                    "text/plain",
+                    "missing".to_string(),
+                ),
+            };
+            let resp = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                content_type,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (base_url, handle)
+}
+
+fn js_session() -> BrowserSession {
+    BrowserSession::new(SessionConfig {
+        enable_js: true,
+        allow_http: true,
+        https_only: false,
+        ..SessionConfig::default()
+    })
+}
+
+#[test]
+fn module_script_click_increments_counter() {
+    let (base, _handle) = spawn_reliability_site();
+    let mut session = js_session();
+    session.navigate(&format!("{}/module", base)).unwrap();
+    assert!(
+        session.stats().js_scripts_failed == 0,
+        "module scripts should run: {:?}",
+        session.stats().js_last_error
+    );
+    assert!(session.text().contains("0"));
+    session.click_selector("#inc").unwrap();
+    let count = session
+        .eval_js("document.querySelector('#count').textContent")
+        .unwrap();
+    assert_eq!(count, "1");
+    assert!(session.text().contains("1"));
+}
+
+#[test]
+fn open_shadow_form_is_visible_and_submittable() {
+    let (base, _handle) = spawn_reliability_site();
+    let mut session = js_session();
+    session.navigate(&format!("{}/shadow", base)).unwrap();
+    let snap = session.snapshot.as_ref().unwrap();
+    assert!(
+        snap.forms.iter().any(|f| f.action.contains("/shadow-ok")),
+        "snapshot should see the shadow form, forms={:?}",
+        snap.forms
+    );
+    assert!(
+        snap.elements.iter().any(|e| e.name.as_deref() == Some("user")),
+        "snapshot should index the shadow input"
+    );
+    session.fill_selector("input[name=user]", "dana").unwrap();
+    let submit_ref = session
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .elements
+        .iter()
+        .find(|e| e.tag == "button")
+        .unwrap()
+        .ref_id;
+    session.submit_ref(submit_ref).unwrap();
+    assert_eq!(session.snapshot.as_ref().unwrap().title, "Shadow Submitted");
+    assert_eq!(session.current_status, 200);
+}
+
+#[test]
+fn form_submit_http_409_is_reported_as_rejection() {
+    let (base, _handle) = spawn_reliability_site();
+    let mut session = BrowserSession::new(SessionConfig {
+        allow_http: true,
+        https_only: false,
+        ..SessionConfig::default()
+    });
+    session
+        .navigate(&format!("{}/conflict-form", base))
+        .unwrap();
+    let submit_ref = session
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .elements
+        .iter()
+        .find(|e| e.tag == "button")
+        .unwrap()
+        .ref_id;
+    let err = session.submit_ref(submit_ref).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("form submission rejected: HTTP 409"),
+        "unexpected submit error: {msg}"
+    );
+    assert_eq!(session.current_status, 409);
+    assert!(!msg.contains("submitted form"));
+
+    let req = parse_json(&format!(
+        r#"{{"id":1,"method":"submit","params":{{"ref":{}}}}}"#,
+        submit_ref
+    ))
+    .unwrap();
+    // Page is now the 409 body; go back to the form and submit through JSON-RPC.
+    session.back().unwrap();
+    let resp = handle_request(&mut session, &req);
+    assert_eq!(resp.get_bool("ok"), Some(false));
+    assert_eq!(resp.get_u64("status"), Some(409));
+    let err_msg = resp
+        .get("error")
+        .and_then(|e| e.get_str("message"))
+        .unwrap_or("");
+    assert!(err_msg.contains("HTTP 409"), "rpc error: {err_msg}");
+}
+
+#[test]
+fn click_js_exception_is_surfaced() {
+    let (base, _handle) = spawn_reliability_site();
+    let mut session = js_session();
+    session.navigate(&format!("{}/throw", base)).unwrap();
+    let err = session.click_selector("#boom").unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("click exploded"),
+        "click should surface JS exception, got: {msg}"
+    );
+}

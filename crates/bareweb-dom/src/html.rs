@@ -145,11 +145,13 @@ pub fn parse_html(input: &str) -> Document {
         }
     }
 
+    doc.upgrade_declarative_shadow_roots();
     doc
 }
 
 /// Parses an HTML fragment into a [`Document`] without adding implicit `<html>`/`<body>` wrappers.
 pub fn parse_html_fragment(html: &str) -> Document {
+    // parse_html upgrades declarative shadow roots after tree construction.
     parse_html(html)
 }
 

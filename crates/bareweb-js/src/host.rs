@@ -185,6 +185,10 @@ const OP_CONSOLE_PUSH: c_int = 45;
 const OP_SET_TIMER: c_int = 46;
 const OP_CLEAR_TIMER: c_int = 47;
 const OP_FETCH: c_int = 48;
+const OP_ATTACH_SHADOW: c_int = 49;
+const OP_SHADOW_ROOT: c_int = 50;
+const OP_GET_ELEMENT_BY_ID_IN: c_int = 51;
+const OP_SHADOW_MODE: c_int = 52;
 
 pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
     let host = bw_new_object(ctx);
@@ -237,6 +241,10 @@ pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
         ("setTimer", 2, OP_SET_TIMER),
         ("clearTimer", 1, OP_CLEAR_TIMER),
         ("fetch", 4, OP_FETCH),
+        ("attachShadow", 2, OP_ATTACH_SHADOW),
+        ("shadowRoot", 1, OP_SHADOW_ROOT),
+        ("getElementByIdIn", 2, OP_GET_ELEMENT_BY_ID_IN),
+        ("shadowMode", 1, OP_SHADOW_MODE),
     ];
 
     for &(name, arity, op) in defs {
@@ -293,10 +301,8 @@ extern "C" fn native_dispatch(
                 let target = js_to_string_lossy(ctx, arg(args, 0));
                 let doc = &*state.doc;
                 let found = doc
-                    .nodes
-                    .iter()
-                    .find(|n| n.is_element() && n.attr("id") == Some(target.as_str()))
-                    .map(|n| n.id.0 as i32)
+                    .get_element_by_id_within(doc.root, &target)
+                    .map(|n| n.0 as i32)
                     .unwrap_or(-1);
                 bw_new_int32(ctx, found)
             }
@@ -365,6 +371,7 @@ extern "C" fn native_dispatch(
                     Some(NodeKind::Element { .. }) => 1,
                     Some(NodeKind::Text(_)) => 3,
                     Some(NodeKind::Comment(_)) => 8,
+                    Some(NodeKind::ShadowRoot { .. }) => 11,
                     None => 0,
                 };
                 bw_new_int32(ctx, t)
@@ -732,6 +739,42 @@ extern "C" fn native_dispatch(
                     }
                 }
                 bw_undefined()
+            }
+            OP_ATTACH_SHADOW => {
+                let Some(id) = node_id_arg(ctx, args, 0) else {
+                    return bw_new_int32(ctx, -1);
+                };
+                let mode_raw = js_to_string_lossy(ctx, arg(args, 1));
+                let Some(mode) = bareweb_dom::ShadowMode::parse(&mode_raw) else {
+                    return bw_new_int32(ctx, -2);
+                };
+                match (*state.doc).attach_shadow(id, mode) {
+                    Some(sr) => bw_new_int32(ctx, sr.0 as i32),
+                    None => bw_new_int32(ctx, -1),
+                }
+            }
+            OP_SHADOW_ROOT => {
+                let id = node_id_arg(ctx, args, 0)
+                    .and_then(|n| (*state.doc).open_shadow_root(n))
+                    .map(|n| n.0 as i32)
+                    .unwrap_or(-1);
+                bw_new_int32(ctx, id)
+            }
+            OP_GET_ELEMENT_BY_ID_IN => {
+                let root = node_id_arg(ctx, args, 0).unwrap_or((*state.doc).root);
+                let target = js_to_string_lossy(ctx, arg(args, 1));
+                let found = (*state.doc)
+                    .get_element_by_id_within(root, &target)
+                    .map(|n| n.0 as i32)
+                    .unwrap_or(-1);
+                bw_new_int32(ctx, found)
+            }
+            OP_SHADOW_MODE => {
+                let mode = node_id_arg(ctx, args, 0)
+                    .and_then(|n| (*state.doc).get(n).and_then(|node| node.shadow_mode()))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                js_str(ctx, mode)
             }
             OP_FETCH => {
                 let raw_url = js_to_string_lossy(ctx, arg(args, 0));

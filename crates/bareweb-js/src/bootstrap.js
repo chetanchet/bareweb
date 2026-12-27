@@ -7,6 +7,14 @@
     const propHandlers = new Map(); // key -> { onclick: fn, ... }
     const timers = new Map(); // id -> { fn, args, interval }
     let activeElementId = -1;
+    let lastDispatchError = null;
+
+    function recordDispatchError(err) {
+        const message = err && err.message ? String(err.message) : String(err);
+        const stack = err && err.stack ? String(err.stack) : "";
+        lastDispatchError = stack && stack.indexOf(message) < 0 ? message + "\n" + stack : (stack || message);
+        console.error(lastDispatchError);
+    }
 
     function getListenerBucket(key, create) {
         let map = listeners.get(key);
@@ -113,7 +121,7 @@
                 fn.handleEvent(ev);
             }
         } catch (err) {
-            console.error(err && err.stack ? String(err.stack) : String(err));
+            recordDispatchError(err);
         }
     }
 
@@ -129,7 +137,7 @@
                 ev.preventDefault();
             }
         } catch (err) {
-            console.error(err && err.stack ? String(err.stack) : String(err));
+            recordDispatchError(err);
         }
     }
 
@@ -172,7 +180,7 @@
                     const ret = propFn.call(curTarget, ev);
                     if (ret === false && ev.cancelable) ev.preventDefault();
                 } catch (err) {
-                    console.error(err && err.stack ? String(err.stack) : String(err));
+                    recordDispatchError(err);
                 }
                 if (ev._stoppedImmediate) break;
             }
@@ -412,6 +420,8 @@
             obj = new Element(id);
         } else if (kind === 3) {
             obj = new TextNode(id);
+        } else if (kind === 11) {
+            obj = new ShadowRoot(id);
         } else {
             obj = new CommentNode(id);
         }
@@ -697,6 +707,84 @@
         submit() {
             const ev = new Event("submit", { bubbles: true, cancelable: true });
             dispatchOnKey(getNodeId(this), ev);
+        }
+        attachShadow(init) {
+            const mode = init && typeof init === "object" ? String(init.mode || "") : "";
+            if (mode !== "open" && mode !== "closed") {
+                throw new TypeError("attachShadow requires mode 'open' or 'closed'");
+            }
+            const sr = host.attachShadow(getNodeId(this), mode);
+            if (sr === -2) {
+                throw new TypeError("attachShadow requires mode 'open' or 'closed'");
+            }
+            if (sr < 0) {
+                throw new Error("Failed to execute 'attachShadow': Shadow root cannot be created on a host which already hosts a shadow tree.");
+            }
+            return wrapNode(sr);
+        }
+        get shadowRoot() {
+            return wrapNode(host.shadowRoot(getNodeId(this)));
+        }
+    }
+
+    class ShadowRoot extends NodeBase {
+        get nodeType() { return 11; }
+        get nodeName() { return "#document-fragment"; }
+        get mode() { return host.shadowMode(getNodeId(this)) || "closed"; }
+        get host() {
+            const pid = host.parentNode(getNodeId(this));
+            return pid > 0 ? wrapNode(pid) : null;
+        }
+        get innerHTML() { return host.getInnerHtml(getNodeId(this)); }
+        set innerHTML(v) { host.setInnerHtml(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        get textContent() { return host.getText(getNodeId(this)); }
+        set textContent(v) { host.setText(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        get children() {
+            return wrapNodeList(host.elementChildren(getNodeId(this)));
+        }
+        get firstElementChild() {
+            const els = host.elementChildren(getNodeId(this));
+            return els.length > 0 ? wrapNode(els[0]) : null;
+        }
+        get lastElementChild() {
+            const els = host.elementChildren(getNodeId(this));
+            return els.length > 0 ? wrapNode(els[els.length - 1]) : null;
+        }
+        appendChild(child) {
+            const cid = getNodeId(child);
+            if (cid < 0) return child;
+            host.appendChild(getNodeId(this), cid);
+            return child;
+        }
+        removeChild(child) {
+            const cid = getNodeId(child);
+            if (cid < 0) return child;
+            host.removeChild(getNodeId(this), cid);
+            return child;
+        }
+        append(...nodes) {
+            for (let i = 0; i < nodes.length; i++) {
+                const n = nodes[i];
+                if (typeof n === "string") {
+                    host.appendChild(getNodeId(this), host.createText(n));
+                } else {
+                    this.appendChild(n);
+                }
+            }
+        }
+        querySelector(selector) {
+            return wrapNode(host.querySelector(getNodeId(this), String(selector)));
+        }
+        querySelectorAll(selector) {
+            return wrapNodeList(host.querySelectorAll(getNodeId(this), String(selector)));
+        }
+        getElementById(id) {
+            const target = String(id);
+            if (!target) return null;
+            return wrapNode(host.getElementByIdIn(getNodeId(this), target));
+        }
+        getElementsByTagName(tag) {
+            return wrapNodeList(host.querySelectorAll(getNodeId(this), String(tag)));
         }
     }
 
@@ -1150,6 +1238,7 @@
     windowObj.Event = Event;
     windowObj.CustomEvent = CustomEvent;
     windowObj.Element = Element;
+    windowObj.ShadowRoot = ShadowRoot;
     windowObj.Node = NodeBase;
     windowObj.Text = TextNode;
     windowObj.setTimeout = setTimeoutFn;
@@ -1175,8 +1264,15 @@
     // --- Private Rust-only control handle (never exposed on globalThis) ---
     return {
         dispatchEvent(targetKey, eventType, bubbles, cancelable) {
+            lastDispatchError = null;
             const ev = new Event(String(eventType), { bubbles: !!bubbles, cancelable: !!cancelable });
-            return dispatchOnKey(targetKey | 0, ev);
+            const notCancelled = dispatchOnKey(targetKey | 0, ev);
+            if (lastDispatchError) {
+                const err = lastDispatchError;
+                lastDispatchError = null;
+                throw new Error(err);
+            }
+            return notCancelled;
         },
         invokeTimer(timerId) {
             const entry = timers.get(timerId);

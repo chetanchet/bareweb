@@ -1,17 +1,19 @@
 use std::ffi::{CStr, CString};
-use std::os::raw::c_void;
+use std::os::raw::{c_char, c_void};
 use std::time::{Duration, Instant};
 
 use bareweb_dom::{Document, NodeId, NodeKind};
-use bareweb_net::{HttpClient, NetError};
+use bareweb_net::{HttpClient, NetError, Url};
 
 use crate::ffi::{
-    bw_call, bw_eval, bw_eval_compiled, bw_eval_flag_global, bw_free_context, bw_free_runtime,
-    bw_free_value, bw_get_global_object, bw_get_property_str, bw_is_exception, bw_is_job_pending,
+    bw_call, bw_compile_module, bw_eval, bw_eval_compiled, bw_eval_flag_global, bw_eval_flag_module,
+    bw_free_context, bw_free_runtime, bw_free_value, bw_get_context_opaque, bw_get_global_object,
+    bw_get_property_str, bw_is_exception, bw_is_job_pending, bw_is_promise, bw_js_strdup,
     bw_execute_pending_job, bw_memory_used_bytes, bw_new_bool, bw_new_context, bw_new_int32,
-    bw_new_runtime, bw_set_interrupt_handler, bw_set_max_stack_size, bw_set_memory_limit,
-    bw_set_runtime_opaque, bw_to_bool, bw_undefined, js_str, js_to_string_lossy,
-    take_exception_string, JsContextRaw, JsRuntimeRaw, JsVal,
+    bw_new_runtime, bw_promise_result, bw_promise_state, bw_set_interrupt_handler,
+    bw_set_max_stack_size, bw_set_memory_limit, bw_set_module_loader, bw_set_runtime_opaque,
+    bw_throw_reference_error, bw_to_bool, bw_undefined, js_str, js_to_string_lossy,
+    take_exception_string, JsContextRaw, JsModuleDefRaw, JsRuntimeRaw, JsVal,
 };
 use crate::host::{
     build_host_object, interrupt_handler, origin_of, resolve_against_base, HostGuard, HostState,
@@ -55,6 +57,12 @@ impl JsRuntime {
             let state_ptr = (&mut *rt_state as *mut RuntimeState).cast::<c_void>();
             bw_set_runtime_opaque(rt, state_ptr);
             bw_set_interrupt_handler(rt, Some(interrupt_handler), state_ptr);
+            bw_set_module_loader(
+                rt,
+                Some(module_normalize),
+                Some(module_loader),
+                std::ptr::null_mut(),
+            );
 
             let mut runtime = Self {
                 config,
@@ -256,6 +264,68 @@ impl JsRuntime {
         Ok(result_str)
     }
 
+    unsafe fn eval_module_inner(
+        &mut self,
+        doc: &mut Document,
+        client: &mut HttpClient,
+        base_url: &str,
+        code: &str,
+        filename: &str,
+    ) -> Result<(), JsError> {
+        if code.len() > self.config.max_script_bytes {
+            return Err(JsError::ScriptBlocked(format!(
+                "script exceeded max size ({} > {} bytes)",
+                code.len(),
+                self.config.max_script_bytes
+            )));
+        }
+        self.reset_deadline();
+        let _guard = self.make_host_guard(doc, client, base_url);
+        let c_file = CString::new(filename).unwrap_or_else(|_| CString::new("<module>").unwrap());
+        let val = bw_eval(
+            self.ctx,
+            code.as_ptr().cast(),
+            code.len(),
+            c_file.as_ptr(),
+            bw_eval_flag_module(),
+        );
+        if bw_is_exception(val) != 0 {
+            return Err(self.classify_exception(self.ctx));
+        }
+        if let Err(err) = self.settle_module_result(val) {
+            return Err(err);
+        }
+        if let Err(err) = self.drain_microtasks() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    unsafe fn settle_module_result(&mut self, val: JsVal) -> Result<(), JsError> {
+        if bw_is_promise(self.ctx, val) == 0 {
+            bw_free_value(self.ctx, val);
+            return Ok(());
+        }
+        // Drain jobs so the module promise can settle.
+        let drain = self.drain_microtasks();
+        let state = bw_promise_state(self.ctx, val);
+        if state == 2 {
+            // rejected
+            let result = bw_promise_result(self.ctx, val);
+            let msg = js_to_string_lossy(self.ctx, result);
+            bw_free_value(self.ctx, result);
+            bw_free_value(self.ctx, val);
+            let _ = drain;
+            return Err(JsError::SyntaxOrRuntime(if msg.is_empty() {
+                "module evaluation rejected".into()
+            } else {
+                msg
+            }));
+        }
+        bw_free_value(self.ctx, val);
+        drain
+    }
+
     /// Evaluates arbitrary JS code in the current page realm and returns the stringified result.
     pub fn eval(
         &mut self,
@@ -283,13 +353,18 @@ impl JsRuntime {
         let scripts = doc.find_all_by_tag("script");
         let mut normal: Vec<(Option<String>, String)> = Vec::new();
         let mut deferred: Vec<(Option<String>, String)> = Vec::new();
+        let mut modules: Vec<(Option<String>, String)> = Vec::new();
 
         for sid in scripts {
             let Some(node) = doc.get(sid) else {
                 continue;
             };
             let type_attr = node.attr("type").unwrap_or("").trim();
-            if !is_executable_script_type(type_attr) {
+            let is_module = is_module_script_type(type_attr);
+            if !is_module && !is_executable_script_type(type_attr) {
+                continue;
+            }
+            if !is_module && node.has_attr("nomodule") {
                 continue;
             }
             let is_defer = node.has_attr("defer");
@@ -306,7 +381,9 @@ impl JsRuntime {
                 src_attr.filter(|s| !s.is_empty()),
                 inline_code,
             );
-            if is_defer && entry.0.is_some() {
+            if is_module {
+                modules.push(entry);
+            } else if is_defer && entry.0.is_some() {
                 deferred.push(entry);
             } else {
                 normal.push(entry);
@@ -326,36 +403,9 @@ impl JsRuntime {
 
             let (code, label) = match src {
                 Some(ref raw_src) => {
-                    let resolved = resolve_against_base(base_url, raw_src);
-                    let referer = if base_url.is_empty() {
-                        None
-                    } else {
-                        Some(base_url)
-                    };
-                    match client.fetch_subresource(&resolved, referer) {
-                        Ok(resp) => {
-                            if resp.body.len() > self.config.max_script_bytes {
-                                self.stats.scripts_blocked += 1;
-                                self.stats.last_error = Some(format!(
-                                    "script too large: {} ({} bytes)",
-                                    resolved,
-                                    resp.body.len()
-                                ));
-                                continue;
-                            }
-                            (resp.text(), resolved)
-                        }
-                        Err(NetError::Blocked(msg)) => {
-                            self.stats.scripts_blocked += 1;
-                            self.stats.last_error = Some(format!("blocked script: {}", msg));
-                            continue;
-                        }
-                        Err(err) => {
-                            self.stats.scripts_failed += 1;
-                            self.stats.last_error =
-                                Some(format!("failed script '{}': {}", resolved, err));
-                            continue;
-                        }
+                    match self.load_script_source(client, base_url, raw_src) {
+                        Ok(pair) => pair,
+                        Err(()) => continue,
                     }
                 }
                 None => (inline, format!("<inline-script-{}>", idx)),
@@ -367,6 +417,46 @@ impl JsRuntime {
 
             self.stats.scripts_run += 1;
             if let Err(err) = unsafe { self.eval_inner(doc, client, base_url, &code, &label) } {
+                self.stats.scripts_failed += 1;
+                self.stats.last_error = Some(err.to_string());
+            }
+        }
+
+        // Module scripts are deferred: run after classic scripts, in document order.
+        for (idx, (src, inline)) in modules.into_iter().enumerate() {
+            if self.stats.scripts_run >= self.config.max_scripts {
+                self.stats.scripts_blocked += 1;
+                self.stats.last_error = Some(format!(
+                    "script limit reached (max {})",
+                    self.config.max_scripts
+                ));
+                break;
+            }
+
+            let (code, label) = match src {
+                Some(ref raw_src) => {
+                    match self.load_script_source(client, base_url, raw_src) {
+                        Ok(pair) => pair,
+                        Err(()) => continue,
+                    }
+                }
+                None => {
+                    let label = if base_url.is_empty() {
+                        format!("<inline-module-{}>", idx)
+                    } else {
+                        format!("{}#inline-module-{}", strip_url_fragment(base_url), idx)
+                    };
+                    (inline, label)
+                }
+            };
+
+            if code.trim().is_empty() {
+                continue;
+            }
+
+            self.stats.scripts_run += 1;
+            if let Err(err) = unsafe { self.eval_module_inner(doc, client, base_url, &code, &label) }
+            {
                 self.stats.scripts_failed += 1;
                 self.stats.last_error = Some(err.to_string());
             }
@@ -392,11 +482,11 @@ impl JsRuntime {
         client: &mut HttpClient,
         base_url: &str,
         node_id: NodeId,
-    ) -> bool {
+    ) -> Result<bool, JsError> {
         let not_cancelled =
-            self.dispatch_event_key(doc, client, base_url, node_id.0 as i32, "click", true, true);
+            self.dispatch_event_key(doc, client, base_url, node_id.0 as i32, "click", true, true)?;
         self.stats.memory_used_bytes = self.memory_used_bytes();
-        !not_cancelled
+        Ok(!not_cancelled)
     }
 
     /// Dispatches bubbling `input` and `change` events on `node_id`.
@@ -406,12 +496,11 @@ impl JsRuntime {
         client: &mut HttpClient,
         base_url: &str,
         node_id: NodeId,
-    ) {
-        let _ =
-            self.dispatch_event_key(doc, client, base_url, node_id.0 as i32, "input", true, false);
-        let _ =
-            self.dispatch_event_key(doc, client, base_url, node_id.0 as i32, "change", true, false);
+    ) -> Result<(), JsError> {
+        self.dispatch_event_key(doc, client, base_url, node_id.0 as i32, "input", true, false)?;
+        self.dispatch_event_key(doc, client, base_url, node_id.0 as i32, "change", true, false)?;
         self.stats.memory_used_bytes = self.memory_used_bytes();
+        Ok(())
     }
 
     /// Dispatches a bubbling, cancelable `submit` event on `form_id`.
@@ -422,11 +511,11 @@ impl JsRuntime {
         client: &mut HttpClient,
         base_url: &str,
         form_id: NodeId,
-    ) -> bool {
+    ) -> Result<bool, JsError> {
         let not_cancelled =
-            self.dispatch_event_key(doc, client, base_url, form_id.0 as i32, "submit", true, true);
+            self.dispatch_event_key(doc, client, base_url, form_id.0 as i32, "submit", true, true)?;
         self.stats.memory_used_bytes = self.memory_used_bytes();
-        !not_cancelled
+        Ok(!not_cancelled)
     }
 
     /// Returns `true` if the event was NOT cancelled (standard DOM `dispatchEvent` return value).
@@ -439,7 +528,7 @@ impl JsRuntime {
         event_type: &str,
         bubbles: bool,
         cancelable: bool,
-    ) -> bool {
+    ) -> Result<bool, JsError> {
         self.stats.events_dispatched += 1;
         unsafe {
             self.reset_deadline();
@@ -457,14 +546,53 @@ impl JsRuntime {
             if bw_is_exception(res) != 0 {
                 let err = self.classify_exception(self.ctx);
                 self.stats.last_error = Some(err.to_string());
-                return true;
+                return Err(err);
             }
             let not_cancelled = bw_to_bool(self.ctx, res) != 0;
             bw_free_value(self.ctx, res);
             if let Err(err) = self.drain_microtasks() {
                 self.stats.last_error = Some(err.to_string());
+                return Err(err);
             }
-            not_cancelled
+            Ok(not_cancelled)
+        }
+    }
+
+    fn load_script_source(
+        &mut self,
+        client: &mut HttpClient,
+        base_url: &str,
+        raw_src: &str,
+    ) -> Result<(String, String), ()> {
+        let resolved = resolve_against_base(base_url, raw_src);
+        let referer = if base_url.is_empty() {
+            None
+        } else {
+            Some(base_url)
+        };
+        match client.fetch_subresource(&resolved, referer) {
+            Ok(resp) => {
+                if resp.body.len() > self.config.max_script_bytes {
+                    self.stats.scripts_blocked += 1;
+                    self.stats.last_error = Some(format!(
+                        "script too large: {} ({} bytes)",
+                        resolved,
+                        resp.body.len()
+                    ));
+                    return Err(());
+                }
+                Ok((resp.text(), resolved))
+            }
+            Err(NetError::Blocked(msg)) => {
+                self.stats.scripts_blocked += 1;
+                self.stats.last_error = Some(format!("blocked script: {}", msg));
+                Err(())
+            }
+            Err(err) => {
+                self.stats.scripts_failed += 1;
+                self.stats.last_error = Some(format!("failed script '{}': {}", resolved, err));
+                Err(())
+            }
         }
     }
 
@@ -608,4 +736,111 @@ fn is_executable_script_type(raw: &str) -> bool {
             | "text/x-javascript"
             | "application/x-javascript"
     )
+}
+
+fn is_module_script_type(raw: &str) -> bool {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("module")
+}
+
+fn strip_url_fragment(url: &str) -> &str {
+    url.split_once('#').map(|(u, _)| u).unwrap_or(url)
+}
+
+fn same_origin_or_file(page_url: &str, module_url: &str) -> bool {
+    let page = Url::parse(strip_url_fragment(page_url)).ok();
+    let module = Url::parse(strip_url_fragment(module_url)).ok();
+    match (page, module) {
+        (Some(p), Some(m)) => {
+            if p.scheme == "file" && m.scheme == "file" {
+                return true;
+            }
+            p.origin() == m.origin()
+        }
+        _ => module_url.starts_with(strip_url_fragment(page_url)) || !module_url.contains("://"),
+    }
+}
+
+extern "C" fn module_normalize(
+    ctx: *mut JsContextRaw,
+    module_base_name: *const c_char,
+    module_name: *const c_char,
+    _opaque: *mut c_void,
+) -> *mut c_char {
+    unsafe {
+        let base = if module_base_name.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(module_base_name).to_str().unwrap_or("")
+        };
+        let name = if module_name.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(module_name).to_str().unwrap_or("")
+        };
+        let resolved = if name.starts_with("./")
+            || name.starts_with("../")
+            || name.starts_with('/')
+            || name.contains("://")
+        {
+            resolve_against_base(strip_url_fragment(base), name)
+        } else if name.starts_with('.') {
+            resolve_against_base(strip_url_fragment(base), name)
+        } else {
+            name.to_string()
+        };
+        let c_res = CString::new(resolved).unwrap_or_else(|_| CString::new("").unwrap());
+        bw_js_strdup(ctx, c_res.as_ptr())
+    }
+}
+
+extern "C" fn module_loader(
+    ctx: *mut JsContextRaw,
+    module_name: *const c_char,
+    _opaque: *mut c_void,
+) -> *mut JsModuleDefRaw {
+    unsafe {
+        let name = if module_name.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(module_name).to_str().unwrap_or("")
+        };
+        let ptr = bw_get_context_opaque(ctx) as *mut HostState;
+        if ptr.is_null() {
+            let msg = CString::new(format!("could not load module '{}': host unavailable", name))
+                .unwrap();
+            let _ = bw_throw_reference_error(ctx, msg.as_ptr());
+            return std::ptr::null_mut();
+        }
+        let state = &mut *ptr;
+        if !same_origin_or_file(&state.base_url, name) {
+            let msg = CString::new(format!(
+                "blocked cross-origin module import '{}'",
+                name
+            ))
+            .unwrap();
+            let _ = bw_throw_reference_error(ctx, msg.as_ptr());
+            (*state.stats).scripts_blocked += 1;
+            return std::ptr::null_mut();
+        }
+        let client = &mut *state.client;
+        let referer = if state.base_url.is_empty() {
+            None
+        } else {
+            Some(state.base_url.as_str())
+        };
+        let source = match client.fetch_subresource(name, referer) {
+            Ok(resp) => resp.text(),
+            Err(err) => {
+                let msg = CString::new(format!("could not load module '{}': {}", name, err)).unwrap();
+                let _ = bw_throw_reference_error(ctx, msg.as_ptr());
+                return std::ptr::null_mut();
+            }
+        };
+        let c_name = CString::new(name).unwrap_or_else(|_| CString::new("<module>").unwrap());
+        bw_compile_module(ctx, source.as_ptr().cast(), source.len(), c_name.as_ptr())
+    }
 }

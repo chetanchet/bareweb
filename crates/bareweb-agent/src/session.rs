@@ -133,6 +133,11 @@ pub enum AgentError {
     InvalidInput(String),
     UnsupportedFormat(String),
     RefusedBind(String),
+    HttpRejected {
+        status: u16,
+        status_text: String,
+        snippet: String,
+    },
 }
 
 impl fmt::Display for AgentError {
@@ -151,6 +156,21 @@ impl fmt::Display for AgentError {
                 write!(f, "unsupported format: {}", fmt_name)
             }
             AgentError::RefusedBind(msg) => write!(f, "refused bind address: {}", msg),
+            AgentError::HttpRejected {
+                status,
+                status_text,
+                snippet,
+            } => {
+                write!(
+                    f,
+                    "form submission rejected: HTTP {} {}",
+                    status, status_text
+                )?;
+                if !snippet.is_empty() {
+                    write!(f, " ({})", snippet)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -463,7 +483,7 @@ impl BrowserSession {
     pub fn click_selector(&mut self, selector: &str) -> Result<String, AgentError> {
         let node_id = {
             let doc = self.doc.as_ref().ok_or(AgentError::NoDocument)?;
-            doc.query_selector_all(selector)
+            doc.query_selector_all_composed(selector)
                 .into_iter()
                 .next()
                 .ok_or_else(|| AgentError::NotFound(format!("selector '{}'", selector)))?
@@ -511,7 +531,7 @@ impl BrowserSession {
     pub fn fill_selector(&mut self, selector: &str, value: &str) -> Result<String, AgentError> {
         let node_id = {
             let doc = self.doc.as_ref().ok_or(AgentError::NoDocument)?;
-            doc.query_selector_all(selector)
+            doc.query_selector_all_composed(selector)
                 .into_iter()
                 .next()
                 .ok_or_else(|| AgentError::NotFound(format!("selector '{}'", selector)))?
@@ -536,7 +556,7 @@ impl BrowserSession {
     pub fn submit_selector(&mut self, selector: &str) -> Result<&PageSnapshot, AgentError> {
         let node_id = {
             let doc = self.doc.as_ref().ok_or(AgentError::NoDocument)?;
-            doc.query_selector_all(selector)
+            doc.query_selector_all_composed(selector)
                 .into_iter()
                 .next()
                 .ok_or_else(|| AgentError::NotFound(format!("selector '{}'", selector)))?
@@ -1109,7 +1129,7 @@ impl BrowserSession {
     fn find_enclosing_form(doc: &Document, start: NodeId) -> Option<NodeId> {
         if let Some(explicit_id) = doc.attr(start, "form") {
             if let Some(fid) = doc
-                .find_all_by_tag("form")
+                .find_all_by_tag_composed("form")
                 .into_iter()
                 .find(|&f| doc.attr(f, "id") == Some(explicit_id))
             {
@@ -1134,8 +1154,9 @@ impl BrowserSession {
                 .map(|b| resolve_url(&self.current_url, &b))
                 .unwrap_or_else(|| self.current_url.clone());
             if let Some(doc) = self.doc.as_mut() {
-                js_prevented_default =
-                    js.dispatch_click(doc, &mut self.client, &base_url, node_id);
+                js_prevented_default = js
+                    .dispatch_click(doc, &mut self.client, &base_url, node_id)
+                    .map_err(AgentError::Js)?;
             }
             self.refresh_view();
         }
@@ -1194,7 +1215,19 @@ impl BrowserSession {
         if is_submit {
             if let Some(form_id) = node_form {
                 self.submit_form(form_id)?;
-                return Ok(format!("submitted form -> {}", self.current_url));
+                if self.current_status >= 400 {
+                    return Err(http_rejected(
+                        self.current_status,
+                        self.snapshot
+                            .as_ref()
+                            .map(|s| s.text.as_str())
+                            .unwrap_or(""),
+                    ));
+                }
+                return Ok(format!(
+                    "submitted form -> {} (HTTP {})",
+                    self.current_url, self.current_status
+                ));
             }
             // Plain <button> outside any <form> (e.g. calculator.html buttons).
             if tag == "button" && input_type.as_deref() != Some("submit") {
@@ -1253,6 +1286,13 @@ impl BrowserSession {
             (tag, input_type, node_form, name)
         };
 
+        if !matches!(tag.as_str(), "input" | "textarea" | "select") {
+            return Err(AgentError::InvalidInput(format!(
+                "element <{}> is not fillable",
+                tag
+            )));
+        }
+
         let result_msg = if tag == "input" && input_type.as_deref() == Some("checkbox") {
             let desired = parse_bool_toggle(value);
             let checked = {
@@ -1284,7 +1324,8 @@ impl BrowserSession {
                 .map(|b| resolve_url(&self.current_url, &b))
                 .unwrap_or_else(|| self.current_url.clone());
             if let Some(doc) = self.doc.as_mut() {
-                js.dispatch_input(doc, &mut self.client, &base_url, node_id);
+                js.dispatch_input(doc, &mut self.client, &base_url, node_id)
+                    .map_err(AgentError::Js)?;
             }
         }
         self.refresh_view();
@@ -1305,6 +1346,7 @@ impl BrowserSession {
         if let Some(js) = self.js.as_mut() {
             let prevented = if let Some(doc) = self.doc.as_mut() {
                 js.dispatch_submit(doc, &mut self.client, &base_url, form_id)
+                    .map_err(AgentError::Js)?
             } else {
                 false
             };
@@ -1327,7 +1369,53 @@ impl BrowserSession {
             let url = append_query(&action_url, &query);
             self.client.get(&url)?
         };
-        self.load_response(resp, true)
+        let status = resp.status;
+        let snippet = body_snippet(&resp);
+        self.load_response(resp, true)?;
+        if status >= 400 {
+            return Err(http_rejected(status, &snippet));
+        }
+        self.snapshot.as_ref().ok_or(AgentError::NoDocument)
+    }
+}
+
+fn http_rejected(status: u16, snippet: &str) -> AgentError {
+    AgentError::HttpRejected {
+        status,
+        status_text: reason_phrase(status).to_string(),
+        snippet: snippet.chars().take(180).collect(),
+    }
+}
+
+fn body_snippet(resp: &bareweb_net::Response) -> String {
+    let text = resp.text();
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(180).collect()
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
     }
 }
 
@@ -1388,7 +1476,7 @@ fn uncheck_radio_group(doc: &mut Document, form_id: Option<NodeId>, name: Option
     if name.is_empty() {
         return;
     }
-    let inputs = doc.find_all_by_tag("input");
+    let inputs = doc.find_all_by_tag_composed("input");
     for id in inputs {
         let is_radio = doc
             .attr(id, "type")

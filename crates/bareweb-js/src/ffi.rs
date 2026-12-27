@@ -111,7 +111,46 @@ extern "C" {
     ) -> JsVal;
 
     pub fn bw_eval_flag_global() -> c_int;
+    pub fn bw_eval_flag_module() -> c_int;
+    #[allow(dead_code)]
+    pub fn bw_eval_flag_module_compile() -> c_int;
+
+    pub fn bw_set_module_loader(
+        rt: *mut JsRuntimeRaw,
+        normalize: Option<BwModuleNormalizeCb>,
+        loader: Option<BwModuleLoaderCb>,
+        opaque: *mut c_void,
+    );
+    pub fn bw_compile_module(
+        ctx: *mut JsContextRaw,
+        input: *const c_char,
+        input_len: usize,
+        filename: *const c_char,
+    ) -> *mut JsModuleDefRaw;
+    pub fn bw_js_strdup(ctx: *mut JsContextRaw, str: *const c_char) -> *mut c_char;
+    pub fn bw_throw_reference_error(ctx: *mut JsContextRaw, msg: *const c_char) -> JsVal;
+    pub fn bw_is_promise(ctx: *mut JsContextRaw, val: JsVal) -> c_int;
+    pub fn bw_promise_state(ctx: *mut JsContextRaw, val: JsVal) -> c_int;
+    pub fn bw_promise_result(ctx: *mut JsContextRaw, val: JsVal) -> JsVal;
 }
+
+#[repr(C)]
+pub struct JsModuleDefRaw {
+    _private: [u8; 0],
+}
+
+pub type BwModuleLoaderCb = extern "C" fn(
+    ctx: *mut JsContextRaw,
+    module_name: *const c_char,
+    opaque: *mut c_void,
+) -> *mut JsModuleDefRaw;
+
+pub type BwModuleNormalizeCb = extern "C" fn(
+    ctx: *mut JsContextRaw,
+    module_base_name: *const c_char,
+    module_name: *const c_char,
+    opaque: *mut c_void,
+) -> *mut c_char;
 
 /// Safe helper to create a JS string from a Rust `&str`.
 pub unsafe fn js_str(ctx: *mut JsContextRaw, s: &str) -> JsVal {
