@@ -546,6 +546,25 @@ fn gzip_deflate_and_brotli_responses_are_decoded() {
 }
 
 #[test]
+fn head_response_with_content_encoding_keeps_headers_and_empty_body() {
+    let (base, handle) = spawn_mock_server(|req| {
+        assert!(req.starts_with("HEAD "), "expected HEAD request, got {req}");
+        b"HTTP/1.1 200 OK\r\nDate: Mon, 28 Dec 2026 06:34:04 GMT\r\nContent-Type: text/html\r\nContent-Encoding: br\r\nContent-Length: 123\r\nConnection: close\r\n\r\n".to_vec()
+    });
+    let mut policy = PrivacyPolicy::default();
+    policy.allow_local_http = true;
+    policy.https_only = false;
+    let mut client = HttpClient::new(policy);
+    let resp = client
+        .fetch("HEAD", &format!("{}/clock", base), &[], None)
+        .expect("HEAD with Content-Encoding should succeed");
+    handle.join().unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.is_empty());
+    assert_eq!(resp.header("date"), Some("Mon, 28 Dec 2026 06:34:04 GMT"));
+}
+
+#[test]
 fn gzip_bomb_is_capped_by_max_bytes() {
     let huge = vec![b'A'; 64 * 1024];
     let compressed = test_support::gzip_compress(&huge);

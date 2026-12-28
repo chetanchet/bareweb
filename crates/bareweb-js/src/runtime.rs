@@ -588,6 +588,14 @@ impl JsRuntime {
                     ));
                     return Err(());
                 }
+                if !script_response_is_javascript(&resp.content_type, &resp.body) {
+                    self.stats.scripts_failed += 1;
+                    self.stats.last_error = Some(format!(
+                        "script '{}': response is not JavaScript ({})",
+                        resolved, resp.content_type
+                    ));
+                    return Err(());
+                }
                 Ok((resp.text(), resolved))
             }
             Err(NetError::Blocked(msg)) => {
@@ -721,6 +729,32 @@ impl Drop for JsRuntime {
             }
         }
     }
+}
+
+fn script_response_is_javascript(content_type: &str, body: &[u8]) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "text/html" || mime == "application/xhtml+xml" {
+        return false;
+    }
+    let trimmed = body
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(15)
+        .collect::<Vec<u8>>();
+    if trimmed.starts_with(b"<!DOCTYPE")
+        || trimmed.starts_with(b"<!doctype")
+        || trimmed.starts_with(b"<html")
+        || trimmed.starts_with(b"<HTML")
+    {
+        return false;
+    }
+    true
 }
 
 fn is_executable_script_type(raw: &str) -> bool {

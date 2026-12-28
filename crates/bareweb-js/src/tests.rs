@@ -1030,3 +1030,60 @@ fn xhr_intl_and_dom_ready_populate_table() {
     assert!(out.contains("14:30"), "got {out}");
     assert!(out.contains("|4|200"), "got {out}");
 }
+
+#[test]
+fn script_text_document_write_and_html_script_responses() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html(
+        r#"<html><body>
+            <script id="cfg" type="application/json">{"ok":true}</script>
+            <div id="out"></div>
+            <script>
+              const cfg = JSON.parse(document.getElementById("cfg").text);
+              document.write("<span id='written'>wrote</span>");
+              document.getElementById("out").textContent = String(cfg.ok) + ":" + document.getElementById("written").textContent;
+            </script>
+        </body></html>"#,
+    );
+    let mut client = make_client(false);
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.com/");
+    assert_eq!(stats.scripts_failed, 0, "script failed: {:?}", stats.last_error);
+    let out = doc.query_selector("#out").unwrap();
+    assert_eq!(doc.text_content(out), "true:wrote");
+}
+
+#[test]
+fn html_error_pages_are_not_executed_as_scripts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = "<!DOCTYPE html><html><body>missing</body></html>";
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut client = make_client(true);
+    let src = format!("http://127.0.0.1:{}/missing.js", addr.port());
+    let mut doc = parse_html(&format!(
+        r#"<html><body><script src="{src}"></script><p id="ok">ok</p></body></html>"#
+    ));
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.com/");
+    let _ = handle.join();
+    assert_eq!(stats.scripts_failed, 1);
+    assert!(
+        stats
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not JavaScript"),
+        "got {:?}",
+        stats.last_error
+    );
+}

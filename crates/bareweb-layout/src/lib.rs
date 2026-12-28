@@ -1448,4 +1448,285 @@ line2</pre>
         );
         assert_eq!(first.y, second.y);
     }
+
+    #[test]
+    fn author_link_styles_and_text_transform_are_honored() {
+        let html = r#"
+            <style>
+              a { color: #020202; text-decoration: none; }
+              h1 { text-transform: uppercase; }
+            </style>
+            <h1 id="brand"><a href="/">SubsPlease</a></h1>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 640, 200);
+        let texts = text_commands(&layout);
+        let joined: String = texts.iter().map(|t| t.2).collect::<Vec<_>>().join(" ");
+        assert!(
+            joined.contains("SUBSPLEASE"),
+            "text-transform:uppercase should paint SUBSPLEASE, got {joined}"
+        );
+        let link = texts.iter().find(|t| t.2.contains("SUBSPLEASE")).expect("brand text");
+        assert!(!link.5, "author text-decoration:none should suppress link underline");
+        let color_cmd = layout.commands.iter().find_map(|cmd| match cmd {
+            RenderCommand::DrawText { text, color, .. } if text.contains("SUBSPLEASE") => Some(*color),
+            _ => None,
+        });
+        assert_eq!(color_cmd, Some(Color::rgb(2, 2, 2)));
+    }
+
+    #[test]
+    fn flex_percent_widths_keep_header_brand_on_one_line() {
+        let html = r#"
+            <style>
+              .header { display: flex; width: 800px; }
+              .brand { width: 30%; }
+              .nav { width: 70%; }
+              .brand a { font-size: 30px; letter-spacing: 2px; text-transform: uppercase; }
+            </style>
+            <div class="header">
+              <div class="brand" id="brand"><a href="/">SubsPlease</a><p>One stop shop for new anime</p></div>
+              <div class="nav" id="nav">SCHEDULE SHOWS PACKLIST IRC DISCORD RSS</div>
+            </div>
+        "#;
+        let doc = parse_and_style_viewport(html, 800.0);
+        let layout = layout_document(&doc, 800, 240);
+        let brand = box_by_id(&doc, &layout, "brand");
+        let nav = box_by_id(&doc, &layout, "nav");
+        assert!(brand.width >= 200, "30% of 800 should not collapse, got {}", brand.width);
+        assert!(nav.x >= brand.x + brand.width - 2, "nav should sit beside brand");
+        let brand_cmds: Vec<_> = text_commands(&layout)
+            .into_iter()
+            .filter(|t| t.0 >= brand.x && t.0 < brand.x + brand.width && t.1 >= brand.y && t.1 < brand.y + brand.height)
+            .collect();
+        let joined: String = brand_cmds.iter().map(|t| t.2).collect();
+        assert!(
+            joined.contains("SUBSPLEASE"),
+            "brand should paint uppercase title, got {joined}"
+        );
+        let title_ys: Vec<i32> = brand_cmds
+            .iter()
+            .filter(|t| "SUBSPLEASE".contains(t.2) || t.2.contains("SUBSPLEASE"))
+            .map(|t| t.1)
+            .collect();
+        assert!(
+            title_ys.windows(2).all(|w| (w[0] - w[1]).abs() <= 2),
+            "brand title should stay on one line, ys={title_ys:?}"
+        );
+    }
+
+    #[test]
+    fn table_cells_honor_right_alignment_for_dates() {
+        let html = r#"
+            <table style="width: 300px" cellpadding="0" cellspacing="0">
+              <tr>
+                <td>Hello, world!</td>
+                <td id="date" style="text-align: right">Nov 28</td>
+              </tr>
+            </table>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 120);
+        let date_box = box_by_id(&doc, &layout, "date");
+        let date_text = text_commands(&layout)
+            .into_iter()
+            .find(|t| t.2.contains("Nov"))
+            .expect("date text");
+        assert!(
+            date_text.0 + 8 >= date_box.x + date_box.width / 2,
+            "right-aligned date should sit toward the cell's right edge, text_x={} cell={:?}",
+            date_text.0,
+            date_box
+        );
+    }
+
+    #[cfg(feature = "visual")]
+    #[test]
+    fn visual_font_fallback_draws_emoji_without_tofu() {
+        assert!(crate::metrics::using_visual_fonts());
+        let html = r#"<p id="hot" style="font-size: 24px;">New and hot 🔥</p>"#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 80);
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let colored = fb.pixels.chunks_exact(4).any(|p| {
+            let (r, g, b) = (p[0], p[1], p[2]);
+            r > 180 && g > 60 && g < 180 && b < 80
+        });
+        let blue_swapped = fb.pixels.chunks_exact(4).any(|p| {
+            let (r, g, b) = (p[0], p[1], p[2]);
+            b > 180 && g > 60 && g < 180 && r < 80
+        });
+        let ink = fb.pixels.chunks_exact(4).filter(|p| p[0] < 250 || p[1] < 250 || p[2] < 250).count();
+        assert!(ink > 20, "emoji fallback should paint visible pixels");
+        assert!(
+            colored,
+            "fire emoji should paint orange/red after BGRA-to-RGBA conversion"
+        );
+        assert!(
+            !blue_swapped,
+            "fire emoji must not keep FreeType BGRA channel order"
+        );
+    }
+
+    #[cfg(feature = "visual")]
+    #[test]
+    fn bgra_color_glyph_channels_become_rgba() {
+        // Opaque FreeType BGRA pixel for a red/orange sample: B=16, G=96, R=240, A=255.
+        let opaque = crate::visual::bgra_premul_to_rgba(16, 96, 240, 255);
+        assert_eq!(opaque, Color { r: 240, g: 96, b: 16, a: 255 });
+
+        // Premultiplied half-alpha orange must un-premultiply after the channel swap.
+        let premul = crate::visual::bgra_premul_to_rgba(8, 48, 120, 128);
+        assert_eq!(premul.a, 128);
+        assert!(premul.r > premul.b, "red channel should stay ahead of blue, got {premul:?}");
+        assert!(premul.r >= 230 && premul.g >= 90 && premul.b <= 20, "unexpected un-premultiplied color {premul:?}");
+
+        let transparent = crate::visual::bgra_premul_to_rgba(10, 20, 30, 0);
+        assert_eq!(transparent, Color { r: 0, g: 0, b: 0, a: 0 });
+    }
+
+    #[test]
+    fn inline_block_badges_shrink_and_share_a_row() {
+        let html = r#"
+            <style>
+              .badge { background: #ebebeb; padding: 2px 5px; display: inline-block; margin-right: 10px; }
+              .new { background: #34d487; color: #fff; padding: 10px; }
+            </style>
+            <div id="wrap">
+              <span class="badge" id="b1">480p</span>
+              <span class="badge" id="b2">720p</span>
+              <span class="new" id="n1">New!</span>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 640, 160);
+        let b1 = box_by_id(&doc, &layout, "b1");
+        let b2 = box_by_id(&doc, &layout, "b2");
+        let n1 = box_by_id(&doc, &layout, "n1");
+        assert!(b1.width < 120, "badge should shrink to its label, got {}", b1.width);
+        assert_eq!(b1.y, b2.y, "inline-block badges should share a row");
+        assert!(b2.x >= b1.x + b1.width, "second badge should sit beside the first");
+        assert!(n1.width < 120, "padded inline badge should shrink, got {}", n1.width);
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let green = fb.pixels.chunks_exact(4).any(|p| p[1] > 160 && p[0] < 80 && p[2] < 160);
+        assert!(green, "New! badge background should paint");
+    }
+
+    #[test]
+    fn flex_form_columns_keep_search_controls_on_one_row() {
+        let html = r#"
+            <style>
+              .row { display: flex; flex-wrap: wrap; width: 480px; }
+              .col-10 { flex: 0 0 62.5%; max-width: 62.5%; }
+              .col-6 { flex: 0 0 37.5%; max-width: 37.5%; }
+              button { background: #b3b3b3; color: #fff; text-transform: uppercase; padding: 12px 24px; border: none; }
+            </style>
+            <form class="row">
+              <input id="q" class="col-10" placeholder="Kami">
+              <button id="go" class="col-6" type="submit">Search</button>
+            </form>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 640, 160);
+        let q = box_by_id(&doc, &layout, "q");
+        let go = box_by_id(&doc, &layout, "go");
+        assert!(
+            (q.y - go.y).abs() <= 8,
+            "search input and button should share a row: q={:?} go={:?}",
+            q,
+            go
+        );
+        assert!(go.x >= q.x + q.width - 4, "button should sit beside the input");
+        let label = text_commands(&layout)
+            .into_iter()
+            .map(|t| t.2)
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(label.contains("SEARCH"), "button label should honor text-transform, got {label}");
+    }
+
+    #[test]
+    fn nested_flex_form_keeps_controls_on_one_row() {
+        let html = r#"
+            <style>
+              .row { display:flex; flex-wrap:wrap; }
+              .col-sm-8 { flex: 0 0 50%; max-width: 50%; }
+              .col-10 { flex: 0 0 62.5%; max-width: 62.5%; }
+              .col-6 { flex: 0 0 37.5%; max-width: 37.5%; }
+            </style>
+            <div class="row">
+              <h2 class="col-sm-8">New and hot</h2>
+              <form class="col-sm-8 row" id="f">
+                <input class="col-10" id="q">
+                <button class="col-6" id="go">Search</button>
+              </form>
+            </div>
+        "#;
+        let doc = parse_and_style_viewport(html, 1280.0);
+        let form = doc.get(doc.query_selector("#f").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(form.display, bareweb_dom::Display::Flex);
+        let input = doc.get(doc.query_selector("#q").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(input.flex_basis, bareweb_dom::FlexBasis::Percent(62.5));
+        let layout = layout_document(&doc, 1280, 400);
+        let q = box_by_id(&doc, &layout, "q");
+        let go = box_by_id(&doc, &layout, "go");
+        assert!(
+            (q.y - go.y).abs() <= 8,
+            "nested form controls should share a row: q={:?} go={:?} form_display={:?}",
+            q,
+            go,
+            form.display
+        );
+    }
+
+    #[test]
+    fn sidebar_tables_keep_dates_and_times_on_the_right() {
+        let html = r##"
+            <style>
+              table { width: 100%; border-collapse: collapse; min-width: 100%; }
+              td { padding: 8px; }
+              .news-date { text-align: right; }
+              .schedule-widget-time { text-align: right; white-space: nowrap; }
+            </style>
+            <div style="width: 360px">
+              <table id="news">
+                <tr>
+                  <td class="news-title"><a href="#">We care! Batches, VRV, and more</a></td>
+                  <td class="news-date" id="d1">Jan 03</td>
+                </tr>
+                <tr>
+                  <td class="news-title"><a href="#">Hello, world!</a></td>
+                  <td class="news-date" id="d2">Nov 28</td>
+                </tr>
+              </table>
+              <table id="sched">
+                <tr>
+                  <td class="schedule-widget-show">PSYREN</td>
+                  <td class="schedule-widget-time" id="t1">14:30</td>
+                </tr>
+              </table>
+            </div>
+        "##;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 240);
+        let d1 = box_by_id(&doc, &layout, "d1");
+        let d2 = box_by_id(&doc, &layout, "d2");
+        let t1 = box_by_id(&doc, &layout, "t1");
+        assert!(d1.width >= 48, "date column should fit 'Jan 03', got {}", d1.width);
+        assert!(d2.width >= 48, "date column should fit 'Nov 28', got {}", d2.width);
+        assert!(t1.width >= 40, "time column should fit '14:30', got {}", t1.width);
+        assert!(d1.x > 140, "date should sit on the right, x={}", d1.x);
+        assert!(t1.x > 80, "time should sit on the right, x={}", t1.x);
+        let date_cmds: Vec<_> = text_commands(&layout)
+            .into_iter()
+            .filter(|t| t.2.contains("Jan") || t.2.contains("Nov") || t.2.contains("03") || t.2.contains("28"))
+            .collect();
+        let jan_y = date_cmds.iter().find(|t| t.2.contains("Jan") || t.2.contains("03")).map(|t| t.1);
+        let nov_y = date_cmds.iter().find(|t| t.2.contains("Nov") || t.2.contains("28")).map(|t| t.1);
+        if let (Some(a), Some(b)) = (jan_y, nov_y) {
+            assert!(b > a + 8, "date rows should not overlap: jan_y={a} nov_y={b}");
+        }
+    }
 }

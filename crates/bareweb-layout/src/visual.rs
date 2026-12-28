@@ -36,6 +36,7 @@ extern "C" {
         origin_x: c_int,
         origin_y: c_int,
         cb: extern "C" fn(c_int, c_int, c_int, c_int, c_int, *const c_uchar, *mut c_void),
+        color_cb: extern "C" fn(c_int, c_int, c_int, c_int, c_int, *const c_uchar, *mut c_void),
         user: *mut c_void,
     ) -> c_int;
     fn bw_decode_png(
@@ -61,6 +62,33 @@ extern "C" {
     ) -> c_int;
     fn bw_webp_available() -> c_int;
     fn bw_free(p: *mut c_void);
+    fn bw_bgra_premul_to_rgba(
+        b: c_uchar,
+        g: c_uchar,
+        r: c_uchar,
+        a: c_uchar,
+        out_r: *mut c_uchar,
+        out_g: *mut c_uchar,
+        out_b: *mut c_uchar,
+        out_a: *mut c_uchar,
+    );
+}
+
+/// Convert one premultiplied FreeType BGRA pixel into straight RGBA.
+pub fn bgra_premul_to_rgba(b: u8, g: u8, r: u8, a: u8) -> Color {
+    let mut out_r = 0;
+    let mut out_g = 0;
+    let mut out_b = 0;
+    let mut out_a = 0;
+    unsafe {
+        bw_bgra_premul_to_rgba(b, g, r, a, &mut out_r, &mut out_g, &mut out_b, &mut out_a);
+    }
+    Color {
+        r: out_r,
+        g: out_g,
+        b: out_b,
+        a: out_a,
+    }
 }
 
 pub fn webp_available() -> bool {
@@ -182,6 +210,39 @@ pub fn line_height(spec: FontSpec) -> Option<i32> {
     line_height_unlocked(spec)
 }
 
+extern "C" fn blit_color_glyph(
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    pitch: c_int,
+    rgba: *const c_uchar,
+    user: *mut c_void,
+) {
+    if rgba.is_null() || user.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let state = unsafe { &mut *(user as *mut GlyphBlit) };
+    let fb = unsafe { &mut *state.fb };
+    let pitch_u = pitch.unsigned_abs() as usize;
+    for row in 0..h {
+        for col in 0..w {
+            let idx = (row as usize).saturating_mul(pitch_u) + (col as usize).saturating_mul(4);
+            let px = unsafe { std::slice::from_raw_parts(rgba.add(idx), 4) };
+            fb.set_pixel(
+                x + col,
+                y + row,
+                Color {
+                    r: px[0],
+                    g: px[1],
+                    b: px[2],
+                    a: px[3],
+                },
+            );
+        }
+    }
+}
+
 extern "C" fn blit_glyph(
     x: c_int,
     y: c_int,
@@ -233,6 +294,7 @@ pub fn draw_text(
             x,
             y,
             blit_glyph,
+            blit_color_glyph,
             &mut state as *mut GlyphBlit as *mut c_void,
         )
     };

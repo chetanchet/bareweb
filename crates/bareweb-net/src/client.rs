@@ -854,7 +854,8 @@ fn read_to_eof_limited<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<
 
 fn decode_response_body(resp: &RawResponse, max_bytes: usize) -> Result<Vec<u8>> {
     let encoding = resp.header("content-encoding").unwrap_or("").trim();
-    if encoding.is_empty() {
+    // HEAD/204/304 responses have no payload even when Content-Encoding is set.
+    if encoding.is_empty() || resp.body.is_empty() {
         if resp.body.len() > max_bytes {
             return Err(NetError::ResponseTooLarge(max_bytes));
         }
