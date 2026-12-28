@@ -62,6 +62,33 @@ extern "C" {
     ) -> c_int;
     fn bw_webp_available() -> c_int;
     fn bw_free(p: *mut c_void);
+    fn bw_bgra_premul_to_rgba(
+        b: c_uchar,
+        g: c_uchar,
+        r: c_uchar,
+        a: c_uchar,
+        out_r: *mut c_uchar,
+        out_g: *mut c_uchar,
+        out_b: *mut c_uchar,
+        out_a: *mut c_uchar,
+    );
+}
+
+/// Convert one premultiplied FreeType BGRA pixel into straight RGBA.
+pub fn bgra_premul_to_rgba(b: u8, g: u8, r: u8, a: u8) -> Color {
+    let mut out_r = 0;
+    let mut out_g = 0;
+    let mut out_b = 0;
+    let mut out_a = 0;
+    unsafe {
+        bw_bgra_premul_to_rgba(b, g, r, a, &mut out_r, &mut out_g, &mut out_b, &mut out_a);
+    }
+    Color {
+        r: out_r,
+        g: out_g,
+        b: out_b,
+        a: out_a,
+    }
 }
 
 pub fn webp_available() -> bool {

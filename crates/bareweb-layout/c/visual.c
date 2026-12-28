@@ -293,6 +293,45 @@ static FT_Face fallback_face_for(uint32_t cp, unsigned px) {
     return face_has_glyph(face, cp) ? face : NULL;
 }
 
+/* FreeType FT_PIXEL_MODE_BGRA stores premultiplied blue, green, red, alpha. */
+static void bgra_premul_to_rgba(const unsigned char *src, unsigned char *dst) {
+    unsigned int b = src[0];
+    unsigned int g = src[1];
+    unsigned int r = src[2];
+    unsigned int a = src[3];
+    if (a == 0) {
+        dst[0] = 0;
+        dst[1] = 0;
+        dst[2] = 0;
+        dst[3] = 0;
+        return;
+    }
+    if (a < 255) {
+        r = (r * 255u + a / 2u) / a;
+        g = (g * 255u + a / 2u) / a;
+        b = (b * 255u + a / 2u) / a;
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+    }
+    dst[0] = (unsigned char)r;
+    dst[1] = (unsigned char)g;
+    dst[2] = (unsigned char)b;
+    dst[3] = (unsigned char)a;
+}
+
+void bw_bgra_premul_to_rgba(unsigned char b, unsigned char g, unsigned char r, unsigned char a,
+                            unsigned char *out_r, unsigned char *out_g,
+                            unsigned char *out_b, unsigned char *out_a) {
+    unsigned char src[4] = { b, g, r, a };
+    unsigned char dst[4];
+    bgra_premul_to_rgba(src, dst);
+    if (out_r) *out_r = dst[0];
+    if (out_g) *out_g = dst[1];
+    if (out_b) *out_b = dst[2];
+    if (out_a) *out_a = dst[3];
+}
+
 static unsigned char *scale_buffer(const unsigned char *src, int sw, int sh, int spitch,
                                   int dw, int dh, int dpitch, int bpp) {
     if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
@@ -364,6 +403,16 @@ static CachedGlyph *cache_glyph(FT_Face face, int slot, unsigned px, uint32_t cp
         if (dh < 1) dh = 1;
         int dpitch = dw * bpp;
         g->cov = scale_buffer(gs->bitmap.buffer, g->width, g->rows, src_pitch, dw, dh, dpitch, bpp);
+        if (g->color && g->cov) {
+            for (int y = 0; y < dh; y++) {
+                unsigned char *row = g->cov + (size_t)y * (size_t)dpitch;
+                for (int x = 0; x < dw; x++) {
+                    unsigned char rgba[4];
+                    bgra_premul_to_rgba(row + x * 4, rgba);
+                    memcpy(row + x * 4, rgba, 4);
+                }
+            }
+        }
         g->left = (int)((float)g->left * (float)dh / (float)g->rows);
         g->top = (int)((float)g->top * (float)dh / (float)g->rows);
         g->advance = (int)((float)g->advance * (float)dh / (float)g->rows + 0.5f);
@@ -381,10 +430,7 @@ static CachedGlyph *cache_glyph(FT_Face face, int slot, unsigned px, uint32_t cp
                         const unsigned char *src = gs->bitmap.buffer + (size_t)y * (size_t)src_pitch;
                         unsigned char *dst = g->cov + (size_t)y * (size_t)g->pitch;
                         for (int x = 0; x < g->width; x++) {
-                            dst[x * 4 + 0] = src[x * 4 + 2];
-                            dst[x * 4 + 1] = src[x * 4 + 1];
-                            dst[x * 4 + 2] = src[x * 4 + 0];
-                            dst[x * 4 + 3] = src[x * 4 + 3];
+                            bgra_premul_to_rgba(src + x * 4, dst + x * 4);
                         }
                     }
                 } else if (src_pitch == g->pitch) {

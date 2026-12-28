@@ -1553,12 +1553,37 @@ line2</pre>
             let (r, g, b) = (p[0], p[1], p[2]);
             r > 180 && g > 60 && g < 180 && b < 80
         });
+        let blue_swapped = fb.pixels.chunks_exact(4).any(|p| {
+            let (r, g, b) = (p[0], p[1], p[2]);
+            b > 180 && g > 60 && g < 180 && r < 80
+        });
         let ink = fb.pixels.chunks_exact(4).filter(|p| p[0] < 250 || p[1] < 250 || p[2] < 250).count();
         assert!(ink > 20, "emoji fallback should paint visible pixels");
         assert!(
-            colored || ink > 40,
-            "missing-glyph fallback should draw the fire emoji rather than an empty box"
+            colored,
+            "fire emoji should paint orange/red after BGRA-to-RGBA conversion"
         );
+        assert!(
+            !blue_swapped,
+            "fire emoji must not keep FreeType BGRA channel order"
+        );
+    }
+
+    #[cfg(feature = "visual")]
+    #[test]
+    fn bgra_color_glyph_channels_become_rgba() {
+        // Opaque FreeType BGRA pixel for a red/orange sample: B=16, G=96, R=240, A=255.
+        let opaque = crate::visual::bgra_premul_to_rgba(16, 96, 240, 255);
+        assert_eq!(opaque, Color { r: 240, g: 96, b: 16, a: 255 });
+
+        // Premultiplied half-alpha orange must un-premultiply after the channel swap.
+        let premul = crate::visual::bgra_premul_to_rgba(8, 48, 120, 128);
+        assert_eq!(premul.a, 128);
+        assert!(premul.r > premul.b, "red channel should stay ahead of blue, got {premul:?}");
+        assert!(premul.r >= 230 && premul.g >= 90 && premul.b <= 20, "unexpected un-premultiplied color {premul:?}");
+
+        let transparent = crate::visual::bgra_premul_to_rgba(10, 20, 30, 0);
+        assert_eq!(transparent, Color { r: 0, g: 0, b: 0, a: 0 });
     }
 
     #[test]
