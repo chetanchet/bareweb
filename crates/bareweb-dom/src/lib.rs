@@ -4,11 +4,11 @@ pub mod extract;
 pub mod html;
 
 pub use css::{
-    apply_styles, apply_styles_for_viewport, apply_styles_with_compiled, compile_stylesheet,
-    parse_color, AlignItems, AlignSelf, BoxSizing, Color, CompiledStylesheet, ComputedStyle,
-    CssLen, Display, FlexBasis, FlexDirection, FlexWrap, Float, FontFamily, GridColumn,
-    JustifyContent, Position, TextAlign, TextTransform, TrackPiece, TrackRepeat, TrackSize,
-    VerticalAlign,
+    apply_styles, apply_styles_for_viewport, apply_styles_subtree, apply_styles_with_compiled,
+    compile_stylesheet, parse_color, AlignItems, AlignSelf, BoxSizing, Color, CompiledStylesheet,
+    ComputedStyle, CssLen, Display, FlexBasis, FlexDirection, FlexWrap, Float, FontFamily,
+    GridColumn, JustifyContent, Position, TextAlign, TextTransform, TrackPiece, TrackRepeat,
+    TrackSize, VerticalAlign,
 };
 pub use dom::{Document, Node, NodeId, NodeKind, ShadowMode};
 pub use extract::{

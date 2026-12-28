@@ -7,9 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bareweb_dom::{
-    apply_styles_with_compiled, build_form_submission, build_snapshot, compile_stylesheet,
-    format_agent_snapshot, parse_html, resolve_url, set_input_value, CompiledStylesheet, Document,
-    NodeId, NodeKind, PageSnapshot,
+    apply_styles_subtree, apply_styles_with_compiled, build_form_submission, build_snapshot,
+    compile_stylesheet, format_agent_snapshot, parse_html, resolve_url, set_input_value,
+    CompiledStylesheet, Document, NodeId, NodeKind, PageSnapshot,
 };
 use bareweb_js::{JsConfig, JsError, JsRuntime, JsStats};
 use bareweb_layout::{draw_chrome_bar, render_layout, LayoutResult};
@@ -61,6 +61,7 @@ pub struct SessionConfig {
     pub viewport: (u32, u32),
     pub fetch_stylesheets: bool,
     pub keep_history: bool,
+    pub build_snapshot_on_nav: bool,
     pub enable_js: bool,
     pub js_memory_limit_mb: usize,
     pub js_timeout_ms: u64,
@@ -86,6 +87,7 @@ impl Default for SessionConfig {
             viewport: (1024, 768),
             fetch_stylesheets: true,
             keep_history: true,
+            build_snapshot_on_nav: true,
             enable_js: false,
             js_memory_limit_mb: 16,
             js_timeout_ms: 2000,
@@ -114,6 +116,7 @@ impl SessionConfig {
             viewport: (1024, 768),
             fetch_stylesheets: true,
             keep_history: true,
+            build_snapshot_on_nav: true,
             enable_js: profile.default_enable_js(),
             js_memory_limit_mb: 16,
             js_timeout_ms: 2000,
@@ -392,11 +395,16 @@ pub struct BrowserSession {
     pub was_upgraded_https: bool,
     pub fetch_stylesheets: bool,
     pub keep_history: bool,
+    pub build_snapshot_on_nav: bool,
     pub stylesheets_loaded: usize,
     pub stylesheets_skipped: usize,
     stylesheet_cache: SharedStylesheetCache,
     current_compiled_sheets: Vec<Arc<CompiledStylesheet>>,
+    js_enabled: bool,
+    js_config: Option<JsConfig>,
     js_reset_pending: bool,
+    png_raw_buf: Vec<u8>,
+    png_zlib_buf: Vec<u8>,
 }
 
 impl BrowserSession {
@@ -404,20 +412,21 @@ impl BrowserSession {
         let viewport = (config.viewport.0.max(1), config.viewport.1.max(1));
         let fetch_stylesheets = config.fetch_stylesheets;
         let keep_history = config.keep_history;
-        let js = if config.enable_js {
-            let js_cfg = JsConfig {
+        let build_snapshot_on_nav = config.build_snapshot_on_nav;
+        let js_enabled = config.enable_js;
+        let js_config = if js_enabled {
+            Some(JsConfig {
                 memory_limit_bytes: config.js_memory_limit_mb.max(1).saturating_mul(1024 * 1024),
                 timeout_ms: config.js_timeout_ms.max(1),
                 ..JsConfig::default()
-            };
-            JsRuntime::new(js_cfg).ok()
+            })
         } else {
             None
         };
         let client = HttpClient::new(config.to_privacy_policy());
         Self {
             client,
-            js,
+            js: None,
             history: Vec::new(),
             history_idx: None,
             doc: None,
@@ -430,12 +439,41 @@ impl BrowserSession {
             was_upgraded_https: false,
             fetch_stylesheets,
             keep_history,
+            build_snapshot_on_nav,
             stylesheets_loaded: 0,
             stylesheets_skipped: 0,
             stylesheet_cache: Arc::new(Mutex::new(HashMap::new())),
             current_compiled_sheets: Vec::new(),
+            js_enabled,
+            js_config,
             js_reset_pending: false,
+            png_raw_buf: Vec::new(),
+            png_zlib_buf: Vec::new(),
         }
+    }
+
+    /// Lazily construct the QuickJS-ng runtime on first script execution or `eval_js()`.
+    fn ensure_js(&mut self) -> Option<&mut JsRuntime> {
+        if !self.js_enabled {
+            return None;
+        }
+        if self.js.is_none() {
+            if let Some(cfg) = self.js_config.clone() {
+                self.js = JsRuntime::new(cfg).ok();
+                self.js_reset_pending = false;
+            }
+        }
+        self.js.as_mut()
+    }
+
+    /// Build the `PageSnapshot` on demand when `build_snapshot_on_nav` is disabled.
+    pub fn ensure_snapshot(&mut self) -> Result<&PageSnapshot, AgentError> {
+        if self.snapshot.is_none() {
+            let base = self.effective_base_url();
+            let doc = self.doc.as_ref().ok_or(AgentError::NoDocument)?;
+            self.snapshot = Some(build_snapshot(doc, &base));
+        }
+        self.snapshot.as_ref().ok_or(AgentError::NoDocument)
     }
 
     /// Create an empty thread-safe compiled stylesheet cache to share across crawl workers.
@@ -466,6 +504,25 @@ impl BrowserSession {
         };
         let resp = self.client.get(&target)?;
         self.load_response(resp, true)
+    }
+
+    /// Navigate without eagerly building a `PageSnapshot` (ideal for `--screenshot`).
+    pub fn navigate_no_snapshot(&mut self, url: &str) -> Result<(), AgentError> {
+        let target = if self.current_url.is_empty() {
+            url.trim().to_string()
+        } else {
+            resolve_url(&self.current_url, url.trim())
+        };
+        let resp = self.client.get(&target)?;
+        let prev = self.build_snapshot_on_nav;
+        self.build_snapshot_on_nav = false;
+        let res = self.load_response(resp, true).map(|_| ());
+        self.build_snapshot_on_nav = prev;
+        match res {
+            Ok(()) | Err(AgentError::NoDocument) if self.doc.is_some() => Ok(()),
+            Ok(()) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Go back one step in session history.
@@ -672,7 +729,7 @@ impl BrowserSession {
         }
 
         match format.to_ascii_lowercase().as_str() {
-            "png" => Ok(fb.to_png()),
+            "png" => Ok(fb.to_png_with_scratch(&mut self.png_raw_buf, &mut self.png_zlib_buf)),
             "ppm" => Ok(fb.to_ppm()),
             other => Err(AgentError::UnsupportedFormat(format!(
                 "'{}' (expected png or ppm)",
@@ -724,15 +781,17 @@ impl BrowserSession {
     /// Evaluate a JavaScript expression/script in the current page realm (requires `enable_js`).
     pub fn eval_js(&mut self, code: &str) -> Result<String, AgentError> {
         let base_url = self.effective_base_url();
+        let reset_pending = self.js_reset_pending;
+        let sheets = self.current_compiled_sheets.clone();
+        let viewport_w = self.viewport.0 as f32;
+        if self.ensure_js().is_none() {
+            return Err(AgentError::Js(JsError::Disabled));
+        }
         let js = self.js.as_mut().ok_or(AgentError::Js(JsError::Disabled))?;
-        if self.js_reset_pending {
+        if reset_pending {
             js.reset().map_err(AgentError::Js)?;
             self.js_reset_pending = false;
-            js.set_compiled_stylesheets(
-                self.current_compiled_sheets.clone(),
-                self.viewport.0 as f32,
-                false,
-            );
+            js.set_compiled_stylesheets(sheets, viewport_w, false);
         }
         let doc = self.doc.as_mut().ok_or(AgentError::NoDocument)?;
         let res = js.eval(doc, &mut self.client, &base_url, code);
@@ -822,7 +881,7 @@ impl BrowserSession {
             history_index: self.history_idx,
             viewport: self.viewport,
             rss_kb: read_rss_kb(),
-            js_enabled: self.js.is_some(),
+            js_enabled: self.js_enabled,
             js_scripts_run: js_stats.scripts_run,
             js_scripts_blocked: js_stats.scripts_blocked,
             js_scripts_failed: js_stats.scripts_failed,
@@ -941,7 +1000,7 @@ impl BrowserSession {
             ("title", JsonValue::string(&snap.title)),
             ("status", JsonValue::Number(self.current_status as f64)),
             ("is_tls", JsonValue::Bool(self.is_tls)),
-            ("js_enabled", JsonValue::Bool(self.js.is_some())),
+            ("js_enabled", JsonValue::Bool(self.js_enabled)),
             ("text", JsonValue::string(&snap.text)),
             ("markdown", JsonValue::string(&snap.markdown)),
             ("elements", JsonValue::Array(elements)),
@@ -1097,15 +1156,21 @@ impl BrowserSession {
         let has_scripts = doc.has_tag("script");
         let mut ran_js = false;
         let mut needs_style = true;
-        if let Some(js) = self.js.as_mut() {
+        let mut dirty_subtree: Option<NodeId> = None;
+        if self.js_enabled {
             if has_scripts {
-                if js.reset().is_ok() {
-                    ran_js = true;
-                    self.js_reset_pending = false;
-                    js.set_compiled_stylesheets(compiled_sheets.clone(), viewport_w, true);
-                    js.execute_page_scripts(&mut doc, &mut self.client, &base_url);
-                    js.flush_timers(&mut doc, &mut self.client, &base_url, 100);
-                    needs_style = js.styles_dirty();
+                if self.ensure_js().is_some() {
+                    if let Some(js) = self.js.as_mut() {
+                        if js.reset().is_ok() {
+                            ran_js = true;
+                            self.js_reset_pending = false;
+                            js.set_compiled_stylesheets(compiled_sheets.clone(), viewport_w, true);
+                            js.execute_page_scripts(&mut doc, &mut self.client, &base_url);
+                            js.flush_timers(&mut doc, &mut self.client, &base_url, 100);
+                            needs_style = js.styles_dirty();
+                            dirty_subtree = js.dirty_root();
+                        }
+                    }
                 }
             } else {
                 self.js_reset_pending = true;
@@ -1113,7 +1178,11 @@ impl BrowserSession {
         }
 
         if needs_style {
-            apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
+            if let Some(root) = dirty_subtree {
+                apply_styles_subtree(&mut doc, root, &css_refs, viewport_w);
+            } else {
+                apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
+            }
         }
 
         let effective_base = if ran_js {
@@ -1123,7 +1192,11 @@ impl BrowserSession {
         } else {
             base_url
         };
-        let snapshot = build_snapshot(&doc, &effective_base);
+        let snapshot = if self.build_snapshot_on_nav {
+            Some(build_snapshot(&doc, &effective_base))
+        } else {
+            None
+        };
 
         self.current_url = url.to_string();
         self.current_status = status;
@@ -1133,7 +1206,7 @@ impl BrowserSession {
         self.stylesheets_skipped = css_skipped_count;
         self.current_compiled_sheets = compiled_sheets;
         self.doc = Some(doc);
-        self.snapshot = Some(snapshot);
+        self.snapshot = snapshot;
         // Layout is deferred until a screenshot, hit-test, or viewport paint needs it.
         self.layout = None;
     }
@@ -1203,8 +1276,11 @@ impl BrowserSession {
         let mut skipped = 0usize;
         let viewport_w = self.viewport.0;
 
+        let mut slots: Vec<Option<(Option<String>, Arc<CompiledStylesheet>)>> = Vec::new();
+        let mut to_fetch: Vec<(usize, String)> = Vec::new();
+
         for link_id in doc.find_all_by_tag("link") {
-            if compiled_sheets.len() >= MAX_EXTERNAL_STYLESHEETS {
+            if slots.len() >= MAX_EXTERNAL_STYLESHEETS {
                 skipped += 1;
                 continue;
             }
@@ -1242,13 +1318,21 @@ impl BrowserSession {
                     }
                     recompiled
                 };
-                if want_raw {
-                    raw_sheets.push(entry.raw.to_string());
-                }
-                compiled_sheets.push(compiled);
-                continue;
+                let raw_opt = if want_raw {
+                    Some(entry.raw.to_string())
+                } else {
+                    None
+                };
+                slots.push(Some((raw_opt, compiled)));
+            } else {
+                let idx = slots.len();
+                slots.push(None);
+                to_fetch.push((idx, resolved));
             }
+        }
 
+        if to_fetch.len() == 1 {
+            let (idx, resolved) = to_fetch.remove(0);
             match self.client.fetch_subresource(&resolved, Some(base_url)) {
                 Ok(resp)
                     if (200..300).contains(&resp.status)
@@ -1270,15 +1354,93 @@ impl BrowserSession {
                             },
                         );
                     }
-                    if want_raw {
-                        raw_sheets.push(text);
-                    }
-                    compiled_sheets.push(compiled);
+                    slots[idx] = Some((if want_raw { Some(text) } else { None }, compiled));
                 }
                 _ => {
                     skipped += 1;
                 }
             }
+        } else if to_fetch.len() > 1 {
+            let workers = to_fetch.len().min(4);
+            let next_i = std::sync::atomic::AtomicUsize::new(0);
+            let dns = self.client.dns_cache();
+            let policy = self.client.policy.clone();
+            let fetched: Mutex<Vec<(usize, String, Option<String>)>> = Mutex::new(Vec::new());
+            let worker_stats: Mutex<Vec<(bareweb_net::PrivacyStats, usize)>> =
+                Mutex::new(Vec::new());
+            let fetched_ref = &fetched;
+            let worker_stats_ref = &worker_stats;
+            let to_fetch_ref = &to_fetch;
+            let next_i_ref = &next_i;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let dns = Arc::clone(&dns);
+                    let policy = policy.clone();
+                    scope.spawn(move || {
+                        let mut client = HttpClient::new(policy);
+                        client.set_shared_dns_cache(dns);
+                        loop {
+                            let i = next_i_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= to_fetch_ref.len() {
+                                break;
+                            }
+                            let (idx, ref resolved) = to_fetch_ref[i];
+                            let body = match client.fetch_subresource(resolved, Some(base_url)) {
+                                Ok(resp)
+                                    if (200..300).contains(&resp.status)
+                                        && resp.body.len() <= MAX_STYLESHEET_BYTES =>
+                                {
+                                    Some(resp.text())
+                                }
+                                _ => None,
+                            };
+                            if let Ok(mut out) = fetched_ref.lock() {
+                                out.push((idx, resolved.clone(), body));
+                            }
+                        }
+                        if let Ok(mut ws) = worker_stats_ref.lock() {
+                            ws.push((client.stats, client.connections_opened));
+                        }
+                    });
+                }
+            });
+            if let Ok(stats_list) = worker_stats.into_inner() {
+                for (st, conns) in stats_list {
+                    self.client.stats.merge(st);
+                    self.client.connections_opened += conns;
+                }
+            }
+            if let Ok(results) = fetched.into_inner() {
+                for (idx, resolved, body_opt) in results {
+                    if let Some(text) = body_opt {
+                        let raw: Arc<str> = Arc::from(text.as_str());
+                        let compiled = Arc::new(compile_stylesheet(&text, viewport_w as f32));
+                        if let Ok(mut cache) = self.stylesheet_cache.lock() {
+                            if cache.len() >= MAX_STYLESHEET_CACHE_ENTRIES {
+                                cache.clear();
+                            }
+                            cache.insert(
+                                resolved,
+                                CachedStylesheet {
+                                    raw: Arc::clone(&raw),
+                                    compiled_viewport: viewport_w,
+                                    compiled: Arc::clone(&compiled),
+                                },
+                            );
+                        }
+                        slots[idx] = Some((if want_raw { Some(text) } else { None }, compiled));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+
+        for slot in slots.into_iter().flatten() {
+            if let Some(raw) = slot.0 {
+                raw_sheets.push(raw);
+            }
+            compiled_sheets.push(slot.1);
         }
 
         (raw_sheets, compiled_sheets, skipped)

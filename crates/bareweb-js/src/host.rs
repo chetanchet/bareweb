@@ -4,7 +4,10 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bareweb_dom::{apply_styles_with_compiled, CompiledStylesheet, ComputedStyle, Document, NodeId, NodeKind};
+use bareweb_dom::{
+    apply_styles_subtree, apply_styles_with_compiled, CompiledStylesheet, ComputedStyle, Document,
+    NodeId, NodeKind,
+};
 use bareweb_net::{HttpClient, NetError, Url};
 
 use crate::ffi::{
@@ -121,6 +124,7 @@ pub struct HostState {
     pub style_sheets: *const Vec<Arc<CompiledStylesheet>>,
     pub style_viewport_w: f32,
     pub styles_dirty: *mut bool,
+    pub dirty_root: *mut Option<NodeId>,
 }
 
 pub struct HostGuard {
@@ -294,6 +298,29 @@ unsafe fn make_id_array(ctx: *mut JsContextRaw, ids: &[NodeId]) -> JsVal {
     arr
 }
 
+fn lowest_common_ancestor(doc: &Document, a: NodeId, b: NodeId) -> NodeId {
+    if a == b {
+        return a;
+    }
+    let mut ancestors_a = Vec::with_capacity(16);
+    let mut cur = Some(a);
+    while let Some(id) = cur {
+        if id == b {
+            return b;
+        }
+        ancestors_a.push(id);
+        cur = doc.parent(id);
+    }
+    let mut cur_b = Some(b);
+    while let Some(id) = cur_b {
+        if ancestors_a.contains(&id) {
+            return id;
+        }
+        cur_b = doc.parent(id);
+    }
+    doc.root
+}
+
 extern "C" fn native_dispatch(
     ctx: *mut JsContextRaw,
     _this_val: JsVal,
@@ -307,6 +334,11 @@ extern "C" fn native_dispatch(
             return bw_undefined();
         }
         let state = &mut *ptr;
+        let args = if argc > 0 && !argv.is_null() {
+            slice::from_raw_parts(argv, argc as usize)
+        } else {
+            &[]
+        };
         if matches!(
             magic,
             OP_SET_ATTR
@@ -321,13 +353,27 @@ extern "C" fn native_dispatch(
                 | OP_ATTACH_SHADOW
         ) && !state.styles_dirty.is_null()
         {
+            let was_dirty = *state.styles_dirty;
             *state.styles_dirty = true;
+            if !state.dirty_root.is_null() {
+                if was_dirty && (*state.dirty_root).is_none() {
+                    // Already pending a full-document cascade.
+                } else if let Some(mutated) = node_id_arg(ctx, args, 0) {
+                    let doc = &*state.doc;
+                    let target = if matches!(magic, OP_REMOVE_NODE) {
+                        doc.parent(mutated).unwrap_or(doc.root)
+                    } else {
+                        mutated
+                    };
+                    *state.dirty_root = Some(match *state.dirty_root {
+                        None => target,
+                        Some(existing) => lowest_common_ancestor(doc, existing, target),
+                    });
+                } else {
+                    *state.dirty_root = None;
+                }
+            }
         }
-        let args = if argc > 0 && !argv.is_null() {
-            slice::from_raw_parts(argv, argc as usize)
-        } else {
-            &[]
-        };
 
         match magic {
             OP_GET_ELEMENT_BY_ID => {
@@ -391,7 +437,16 @@ extern "C" fn native_dispatch(
                     let sheets = &*state.style_sheets;
                     let refs: Vec<&CompiledStylesheet> =
                         sheets.iter().map(|s| s.as_ref()).collect();
-                    apply_styles_with_compiled(&mut *state.doc, &refs, state.style_viewport_w);
+                    let sub_root = if !state.dirty_root.is_null() {
+                        (*state.dirty_root).take()
+                    } else {
+                        None
+                    };
+                    if let Some(root) = sub_root {
+                        apply_styles_subtree(&mut *state.doc, root, &refs, state.style_viewport_w);
+                    } else {
+                        apply_styles_with_compiled(&mut *state.doc, &refs, state.style_viewport_w);
+                    }
                     *state.styles_dirty = false;
                 }
                 let prop = js_to_string_lossy(ctx, arg(args, 1)).to_ascii_lowercase();

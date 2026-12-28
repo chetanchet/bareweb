@@ -573,27 +573,42 @@ impl Framebuffer {
     /// Encode the framebuffer as a valid RGBA8 PNG image.
     /// Scanlines use the Sub filter and zlib (libz) compression at a fast level.
     pub fn to_png(&self) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut zlib = Vec::new();
+        self.to_png_with_scratch(&mut raw, &mut zlib)
+    }
+
+    /// Encode the framebuffer as a PNG reusing caller-provided scratch buffers to avoid
+    /// allocating and zero-filling multi-megabyte buffers on every warm screenshot.
+    pub fn to_png_with_scratch(&self, raw: &mut Vec<u8>, zlib: &mut Vec<u8>) -> Vec<u8> {
         const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
         let row_bytes = (self.width as usize) * 4;
         let raw_len = (self.height as usize) * (1 + row_bytes);
 
+        raw.clear();
+        if raw.capacity() < raw_len {
+            raw.reserve(raw_len - raw.capacity());
+        }
         // Filter type 1 (Sub) with bpp=4: each byte minus the same channel 4 bytes left.
-        let mut raw = vec![0u8; raw_len];
-        for y in 0..(self.height as usize) {
-            let dst_row = y * (1 + row_bytes);
-            raw[dst_row] = 1; // Filter: Sub
-            let src = y * row_bytes;
-            let src_row = &self.pixels[src..src + row_bytes];
-            let dst = &mut raw[dst_row + 1..dst_row + 1 + row_bytes];
-            let peel = row_bytes.min(4);
-            dst[..peel].copy_from_slice(&src_row[..peel]);
-            for i in 4..row_bytes {
-                dst[i] = src_row[i].wrapping_sub(src_row[i - 4]);
+        // Write directly with set_len after initializing every byte to skip zero-filling.
+        let peel = row_bytes.min(4);
+        unsafe {
+            let dst_base = raw.as_mut_ptr();
+            for y in 0..(self.height as usize) {
+                let dst_row = y * (1 + row_bytes);
+                *dst_base.add(dst_row) = 1; // Filter: Sub
+                let src_row = &self.pixels[y * row_bytes..y * row_bytes + row_bytes];
+                let dst = std::slice::from_raw_parts_mut(dst_base.add(dst_row + 1), row_bytes);
+                dst[..peel].copy_from_slice(&src_row[..peel]);
+                for i in 4..row_bytes {
+                    dst[i] = src_row[i].wrapping_sub(src_row[i - 4]);
+                }
             }
+            raw.set_len(raw_len);
         }
 
-        let zlib = zlib_compress(&raw);
+        zlib_compress_into(raw, zlib);
 
         let mut out = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
         out.extend_from_slice(&SIGNATURE);
@@ -607,7 +622,7 @@ impl Framebuffer {
         ihdr[11] = 0; // filter: adaptive (0)
         ihdr[12] = 0; // interlace: none
         write_png_chunk(&mut out, b"IHDR", &ihdr);
-        write_png_chunk(&mut out, b"IDAT", &zlib);
+        write_png_chunk(&mut out, b"IDAT", zlib);
         write_png_chunk(&mut out, b"IEND", &[]);
         out
     }
@@ -708,10 +723,14 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     zlib_crc32(0, bytes)
 }
 
-fn zlib_compress(data: &[u8]) -> Vec<u8> {
+fn zlib_compress_into(data: &[u8], out: &mut Vec<u8>) {
     let bound = unsafe { compressBound(data.len() as c_ulong) } as usize;
-    let mut out = vec![0u8; bound.max(64)];
-    let mut dest_len = out.len() as c_ulong;
+    let needed = bound.max(64);
+    out.clear();
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
+    let mut dest_len = out.capacity() as c_ulong;
     let rc = unsafe {
         compress2(
             out.as_mut_ptr(),
@@ -722,8 +741,9 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
         )
     };
     assert_eq!(rc, Z_OK, "zlib compress2 failed");
-    out.truncate(dest_len as usize);
-    out
+    unsafe {
+        out.set_len(dest_len as usize);
+    }
 }
 
 /// Inflate a zlib stream. Used by unit tests to round-trip PNG IDAT payloads.

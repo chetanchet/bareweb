@@ -117,10 +117,49 @@ impl Node {
 }
 
 /// Arena-based DOM tree.
+use std::collections::HashMap;
+
+const TAG_SCRIPT: u64 = 1 << 0;
+const TAG_STYLE: u64 = 1 << 1;
+const TAG_LINK: u64 = 1 << 2;
+const TAG_BASE: u64 = 1 << 3;
+const TAG_FORM: u64 = 1 << 4;
+const TAG_IMG: u64 = 1 << 5;
+const TAG_SVG: u64 = 1 << 6;
+const TAG_TABLE: u64 = 1 << 7;
+const TAG_IFRAME: u64 = 1 << 8;
+
+#[inline]
+fn tag_bit(tag: &str) -> u64 {
+    if tag.eq_ignore_ascii_case("script") {
+        TAG_SCRIPT
+    } else if tag.eq_ignore_ascii_case("style") {
+        TAG_STYLE
+    } else if tag.eq_ignore_ascii_case("link") {
+        TAG_LINK
+    } else if tag.eq_ignore_ascii_case("base") {
+        TAG_BASE
+    } else if tag.eq_ignore_ascii_case("form") {
+        TAG_FORM
+    } else if tag.eq_ignore_ascii_case("img") {
+        TAG_IMG
+    } else if tag.eq_ignore_ascii_case("svg") {
+        TAG_SVG
+    } else if tag.eq_ignore_ascii_case("table") {
+        TAG_TABLE
+    } else if tag.eq_ignore_ascii_case("iframe") {
+        TAG_IFRAME
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     pub nodes: Vec<Node>,
     pub root: NodeId,
+    tag_mask: u64,
+    id_index: HashMap<String, NodeId>,
 }
 
 impl Default for Document {
@@ -143,6 +182,8 @@ impl Document {
         Self {
             nodes: vec![root_node],
             root: root_id,
+            tag_mask: 0,
+            id_index: HashMap::new(),
         }
     }
 
@@ -160,12 +201,22 @@ impl Document {
         Self {
             nodes,
             root: root_id,
+            tag_mask: 0,
+            id_index: HashMap::new(),
         }
     }
 
     /// Inserts a new node into the arena, attaching it as a child of `parent` if given.
     pub fn add_node(&mut self, parent: Option<NodeId>, kind: NodeKind) -> NodeId {
         let id = NodeId(self.nodes.len());
+        if let NodeKind::Element { ref tag, ref attrs, .. } = kind {
+            self.tag_mask |= tag_bit(tag);
+            if let Some((_, val)) = attrs.iter().find(|(k, _)| k == "id") {
+                if !val.is_empty() {
+                    self.id_index.entry(val.clone()).or_insert(id);
+                }
+            }
+        }
         self.nodes.push(Node {
             id,
             parent,
@@ -216,10 +267,19 @@ impl Document {
 
     /// Sets (or replaces) an attribute on an element node. Name is stored lowercase.
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        let key = name.to_ascii_lowercase();
+        let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        };
+        let is_id = key == "id";
         if let Some(node) = self.nodes.get_mut(id.0) {
             if let NodeKind::Element { attrs, .. } = &mut node.kind {
                 if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| *k == key) {
+                    if is_id && self.id_index.get(existing.as_str()) == Some(&id) {
+                        let old = existing.clone();
+                        self.id_index.remove(&old);
+                    }
                     existing.clear();
                     existing.push_str(value);
                 } else {
@@ -227,13 +287,28 @@ impl Document {
                 }
             }
         }
+        if is_id && !value.is_empty() {
+            self.id_index.insert(value.to_string(), id);
+        }
     }
 
     /// Removes an attribute from an element node if present.
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        let is_id = name.eq_ignore_ascii_case("id");
+        let mut removed_id: Option<String> = None;
         if let Some(node) = self.nodes.get_mut(id.0) {
             if let NodeKind::Element { attrs, .. } = &mut node.kind {
+                if is_id {
+                    if let Some((_, old)) = attrs.iter().find(|(k, _)| k == "id") {
+                        removed_id = Some(old.clone());
+                    }
+                }
                 attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            }
+        }
+        if let Some(old) = removed_id {
+            if self.id_index.get(&old) == Some(&id) {
+                self.id_index.remove(&old);
             }
         }
     }
@@ -764,6 +839,9 @@ impl Document {
 
     /// Returns the `href` of the first `<base href="...">` element, if any.
     pub fn base_url(&self) -> Option<String> {
+        if (self.tag_mask & TAG_BASE) == 0 {
+            return None;
+        }
         for id in self.find_all(|n| n.tag() == Some("base")) {
             if let Some(href) = self.attr(id, "href") {
                 let trimmed = href.trim();
@@ -923,12 +1001,37 @@ impl Document {
         false
     }
 
+    /// Returns true if `node` is reachable from `root` through light-DOM parent links.
+    fn is_connected_light_descendant(&self, node: NodeId, root: NodeId) -> bool {
+        let mut cur = Some(node);
+        while let Some(nid) = cur {
+            if nid == root {
+                return true;
+            }
+            if self.get(nid).map(Node::is_shadow_root).unwrap_or(false) {
+                return false;
+            }
+            cur = self.parent(nid);
+        }
+        false
+    }
+
     /// `getElementById` scoped to a document or shadow root (does not pierce nested shadows).
     pub fn get_element_by_id_within(&self, root: NodeId, target: &str) -> Option<NodeId> {
         if target.is_empty() {
             return None;
         }
         let search_root = if root == self.root {
+            if let Some(&candidate) = self.id_index.get(target) {
+                if let Some(node) = self.get(candidate) {
+                    if node.is_element()
+                        && node.attr("id") == Some(target)
+                        && self.is_connected_light_descendant(candidate, self.root)
+                    {
+                        return Some(candidate);
+                    }
+                }
+            }
             self.root
         } else {
             root
@@ -1027,16 +1130,27 @@ impl Document {
         }
     }
 
-    /// Convenience helper returning all element nodes with the given tag name (case-insensitive).
-    /// Returns true if any element node in the arena has the given lowercase tag name.
+    /// Returns true if any element node in the arena has the given tag name (case-insensitive).
     pub fn has_tag(&self, tag: &str) -> bool {
+        let bit = tag_bit(tag);
+        if bit != 0 {
+            return (self.tag_mask & bit) != 0;
+        }
         self.nodes
             .iter()
             .any(|n| n.tag().map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false))
     }
 
     pub fn find_all_by_tag(&self, tag: &str) -> Vec<NodeId> {
-        let target = tag.to_ascii_lowercase();
+        let bit = tag_bit(tag);
+        if bit != 0 && (self.tag_mask & bit) == 0 {
+            return Vec::new();
+        }
+        let target = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            tag.to_ascii_lowercase()
+        } else {
+            return self.find_all(|n| n.tag() == Some(tag));
+        };
         self.find_all(|n| n.tag() == Some(target.as_str()))
     }
 

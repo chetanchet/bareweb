@@ -531,9 +531,11 @@ fn write_value(value: &JsonValue, out: &mut String, pretty: bool, indent: usize)
             } else if *n == 0.0 {
                 out.push('0');
             } else if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < 9223372036854775808.0 {
-                out.push_str(&format!("{}", *n as i64));
+                use std::fmt::Write;
+                let _ = write!(out, "{}", *n as i64);
             } else {
-                out.push_str(&format!("{}", n));
+                use std::fmt::Write;
+                let _ = write!(out, "{}", n);
             }
         }
         JsonValue::String(s) => write_escaped_string(s, out),
@@ -607,7 +609,8 @@ fn write_escaped_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }

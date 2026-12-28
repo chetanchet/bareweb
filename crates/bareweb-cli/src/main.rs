@@ -86,7 +86,7 @@ fn run() -> Result<(), String> {
         }
         Mode::Screenshot { out_path, url } => {
             let mut session = build_session_with_history(&cfg.options, false)?;
-            let nav_res = session.navigate(&url);
+            let nav_res = session.navigate_no_snapshot(&url);
             if let Err(e) = nav_res {
                 if cfg.options.show_stats {
                     eprint!("{}", format_stats(&session));

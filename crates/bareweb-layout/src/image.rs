@@ -1,6 +1,7 @@
 //! Decoded image store used by layout/rendering when `--features visual` is on.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bareweb_dom::NodeId;
 
@@ -9,7 +10,7 @@ use bareweb_dom::NodeId;
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 /// Images keyed by the `<img>` element that referenced them.
@@ -46,7 +47,7 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<DecodedImage> {
         crate::visual::decode_image(bytes).map(|(width, height, rgba)| DecodedImage {
             width,
             height,
-            rgba,
+            rgba: Arc::from(rgba),
         })
     }
     #[cfg(not(feature = "visual"))]

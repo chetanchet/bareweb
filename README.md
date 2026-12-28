@@ -19,7 +19,7 @@
 
 ## Why bareweb?
 
-- **2.48 MB binary.** A stripped release build is 2,480,680 bytes (2.48 MB); the opt-in visual build is 2.51 MB. It links only system libraries (OpenSSL, zlib, brotli).
+- **~2.96 MB binary.** A stripped release build is currently 2,961,224 bytes (2.96 MB; originally 2.48 MB before CSS Grid, tables, inline SVG, ES modules, and Web API expansions — still ~9× smaller than Blood Browser). It links only system libraries (OpenSSL, zlib, brotli).
 - **Zero crates.io dependencies.** All six workspace crates are pure Rust `std`, plus a vendored core build of MIT-licensed QuickJS-ng `v0.18.0` for JavaScript.
 - **Privacy-first terminal browser and AI-agent engine.** An interactive TUI, headless dump/screenshot modes, a JSON-RPC agent loop, a loopback-only HTTP control API, and a built-in 18-tool MCP server (`bareweb mcp`).
 - **Real layout and rendering.** CSS Flexbox, CSS Grid, tables, positioning, and inline SVG are always on. `--features visual` adds system FreeType/Fontconfig fonts, PNG/JPEG decoding, and optional WebP when `libwebp` is present at build time.

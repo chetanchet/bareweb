@@ -1307,9 +1307,9 @@ struct Rule {
     order: u32,
 }
 
-fn strip_css_comments(input: &str) -> String {
+fn strip_css_comments(input: &str) -> std::borrow::Cow<'_, str> {
     if !input.contains("/*") {
-        return input.to_string();
+        return std::borrow::Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -1324,7 +1324,7 @@ fn strip_css_comments(input: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn parse_stylesheet(css: &str, next_order: &mut u32, viewport_width: f32) -> Vec<Rule> {
@@ -1765,10 +1765,10 @@ fn expand_box_shorthand(val: &str) -> (Option<&str>, Option<&str>, Option<&str>,
 pub struct CompiledStylesheet {
     rules: Vec<Rule>,
     order_span: u32,
-    by_id: HashMap<String, Vec<usize>>,
-    by_class: HashMap<String, Vec<usize>>,
-    by_tag: HashMap<String, Vec<usize>>,
-    universal: Vec<usize>,
+    by_id: HashMap<String, Vec<u32>>,
+    by_class: HashMap<String, Vec<u32>>,
+    by_tag: HashMap<String, Vec<u32>>,
+    universal: Vec<u32>,
     /// Precomputed specificities `(id, class, tag)` indexed in lockstep with `rules`.
     specificities: Vec<(u32, u32, u32)>,
 }
@@ -1778,26 +1778,27 @@ impl CompiledStylesheet {
         let mut next_order = 1u32;
         let rules = parse_stylesheet(css, &mut next_order, viewport_width);
         let order_span = next_order.saturating_sub(1);
-        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut by_class: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut universal: Vec<usize> = Vec::new();
+        let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut universal: Vec<u32> = Vec::new();
         let mut specificities = Vec::with_capacity(rules.len());
 
         for (idx, rule) in rules.iter().enumerate() {
+            let ridx = idx as u32;
             specificities.push(rule.selector.specificity());
             if let Some((last, _)) = rule.selector.parts.last() {
                 if let Some(ref id) = last.id {
-                    by_id.entry(id.clone()).or_default().push(idx);
+                    by_id.entry(id.clone()).or_default().push(ridx);
                 } else if let Some(cls) = last.classes.first() {
-                    by_class.entry(cls.clone()).or_default().push(idx);
+                    by_class.entry(cls.clone()).or_default().push(ridx);
                 } else if let Some(ref tag) = last.tag {
-                    by_tag.entry(tag.clone()).or_default().push(idx);
+                    by_tag.entry(tag.clone()).or_default().push(ridx);
                 } else {
-                    universal.push(idx);
+                    universal.push(ridx);
                 }
             } else {
-                universal.push(idx);
+                universal.push(ridx);
             }
         }
 
@@ -1848,6 +1849,42 @@ pub fn apply_styles_with_compiled(
     external_sheets: &[&CompiledStylesheet],
     viewport_width: f32,
 ) {
+    let root_style = ComputedStyle::default();
+    let initial: Vec<(NodeId, ComputedStyle)> = doc
+        .children(doc.root)
+        .iter()
+        .rev()
+        .map(|&child| (child, root_style.clone()))
+        .collect();
+    apply_styles_from_roots(doc, external_sheets, viewport_width, initial);
+}
+
+/// Incrementally restyle only the subtree rooted at `subtree_root` using its parent's computed style.
+pub fn apply_styles_subtree(
+    doc: &mut Document,
+    subtree_root: NodeId,
+    external_sheets: &[&CompiledStylesheet],
+    viewport_width: f32,
+) {
+    if subtree_root == doc.root {
+        apply_styles_with_compiled(doc, external_sheets, viewport_width);
+        return;
+    }
+    let parent_style = doc
+        .parent(subtree_root)
+        .and_then(|pid| doc.get(pid))
+        .and_then(|n| n.computed())
+        .cloned()
+        .unwrap_or_default();
+    apply_styles_from_roots(doc, external_sheets, viewport_width, vec![(subtree_root, parent_style)]);
+}
+
+fn apply_styles_from_roots(
+    doc: &mut Document,
+    external_sheets: &[&CompiledStylesheet],
+    viewport_width: f32,
+    mut stack: Vec<(NodeId, ComputedStyle)>,
+) {
     // Compile inline <style> elements once for this pass.
     let style_nodes = doc.find_all_by_tag("style");
     let mut inline_sheets: Vec<CompiledStylesheet> = Vec::with_capacity(style_nodes.len());
@@ -1879,15 +1916,8 @@ pub fn apply_styles_with_compiled(
     // Reusable scratch buffers across the whole tree walk (zero alloc per element).
     let mut seen: Vec<u32> = vec![0; max_rules];
     let mut stamp: u32 = 0;
-    let mut candidates: Vec<usize> = Vec::with_capacity(32);
+    let mut candidates: Vec<u32> = Vec::with_capacity(32);
     let mut children: Vec<NodeId> = Vec::with_capacity(16);
-
-    // Walk tree top-down iteratively so children inherit computed styles from parents.
-    let root_style = ComputedStyle::default();
-    let mut stack: Vec<(NodeId, ComputedStyle)> = Vec::new();
-    for &child in doc.children(doc.root).iter().rev() {
-        stack.push((child, root_style.clone()));
-    }
 
     while let Some((node_id, parent_style)) = stack.pop() {
         let (mut style, mut winners, inline_style) = {
@@ -1935,10 +1965,11 @@ pub fn apply_styles_with_compiled(
                         stamp = 1;
                     }
 
-                    let mut push_bucket = |bucket: &[usize]| {
+                    let mut push_bucket = |bucket: &[u32]| {
                         for &ridx in bucket {
-                            if seen[ridx] != stamp {
-                                seen[ridx] = stamp;
+                            let u = ridx as usize;
+                            if seen[u] != stamp {
+                                seen[u] = stamp;
                                 candidates.push(ridx);
                             }
                         }
@@ -1964,9 +1995,10 @@ pub fn apply_styles_with_compiled(
                     }
 
                     for &ridx in &candidates {
-                        let rule = &sheet.rules[ridx];
+                        let u = ridx as usize;
+                        let rule = &sheet.rules[u];
                         if matches_complex(doc, node_id, &rule.selector) {
-                            let (id_count, class_count, tag_count) = sheet.specificities[ridx];
+                            let (id_count, class_count, tag_count) = sheet.specificities[u];
                             let prio = Priority {
                                 important: false,
                                 inline: false,
@@ -2234,26 +2266,44 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
     let elem_fs = style.font_size;
 
     if let Some((_, val)) = &w.display {
-        match val.trim().to_ascii_lowercase().as_str() {
-            "block" | "flow-root" => style.display = Display::Block,
-            "inline" => style.display = Display::Inline,
-            "inline-block" => style.display = Display::InlineBlock,
-            "inline-flex" => style.display = Display::InlineFlex,
-            "grid" => style.display = Display::Grid,
-            "inline-grid" => style.display = Display::InlineGrid,
-            "none" => style.display = Display::None,
-            "flex" => style.display = Display::Flex,
-            "list-item" => style.display = Display::ListItem,
-            "table" => style.display = Display::Table,
-            "inline-table" => style.display = Display::InlineTable,
-            "table-row-group" => style.display = Display::TableRowGroup,
-            "table-header-group" => style.display = Display::TableHeaderGroup,
-            "table-footer-group" => style.display = Display::TableFooterGroup,
-            "table-row" => style.display = Display::TableRow,
-            "table-cell" => style.display = Display::TableCell,
-            "table-caption" => style.display = Display::TableCaption,
-            "table-column" | "table-column-group" => style.display = Display::None,
-            _ => {}
+        let v = val.trim();
+        if v.eq_ignore_ascii_case("block") || v.eq_ignore_ascii_case("flow-root") {
+            style.display = Display::Block;
+        } else if v.eq_ignore_ascii_case("inline") {
+            style.display = Display::Inline;
+        } else if v.eq_ignore_ascii_case("inline-block") {
+            style.display = Display::InlineBlock;
+        } else if v.eq_ignore_ascii_case("inline-flex") {
+            style.display = Display::InlineFlex;
+        } else if v.eq_ignore_ascii_case("grid") {
+            style.display = Display::Grid;
+        } else if v.eq_ignore_ascii_case("inline-grid") {
+            style.display = Display::InlineGrid;
+        } else if v.eq_ignore_ascii_case("none")
+            || v.eq_ignore_ascii_case("table-column")
+            || v.eq_ignore_ascii_case("table-column-group")
+        {
+            style.display = Display::None;
+        } else if v.eq_ignore_ascii_case("flex") {
+            style.display = Display::Flex;
+        } else if v.eq_ignore_ascii_case("list-item") {
+            style.display = Display::ListItem;
+        } else if v.eq_ignore_ascii_case("table") {
+            style.display = Display::Table;
+        } else if v.eq_ignore_ascii_case("inline-table") {
+            style.display = Display::InlineTable;
+        } else if v.eq_ignore_ascii_case("table-row-group") {
+            style.display = Display::TableRowGroup;
+        } else if v.eq_ignore_ascii_case("table-header-group") {
+            style.display = Display::TableHeaderGroup;
+        } else if v.eq_ignore_ascii_case("table-footer-group") {
+            style.display = Display::TableFooterGroup;
+        } else if v.eq_ignore_ascii_case("table-row") {
+            style.display = Display::TableRow;
+        } else if v.eq_ignore_ascii_case("table-cell") {
+            style.display = Display::TableCell;
+        } else if v.eq_ignore_ascii_case("table-caption") {
+            style.display = Display::TableCaption;
         }
     }
     if let Some((_, val)) = &w.color {
@@ -2262,8 +2312,8 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, val)) = &w.background {
-        let lower = val.trim().to_ascii_lowercase();
-        if lower == "none" || lower == "transparent" {
+        let v = val.trim();
+        if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") {
             style.background = None;
         } else if let Some(c) = parse_background_color(val) {
             style.background = Some(c);
@@ -2275,17 +2325,25 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, val)) = &w.font_weight {
-        match val.trim().to_ascii_lowercase().as_str() {
-            "bold" | "bolder" | "600" | "700" | "800" | "900" => style.bold = true,
-            "normal" | "lighter" | "100" | "200" | "300" | "400" | "500" => style.bold = false,
-            _ => {}
+        let v = val.trim();
+        if v.eq_ignore_ascii_case("bold")
+            || v.eq_ignore_ascii_case("bolder")
+            || matches!(v, "600" | "700" | "800" | "900")
+        {
+            style.bold = true;
+        } else if v.eq_ignore_ascii_case("normal")
+            || v.eq_ignore_ascii_case("lighter")
+            || matches!(v, "100" | "200" | "300" | "400" | "500")
+        {
+            style.bold = false;
         }
     }
     if let Some((_, val)) = &w.font_style {
-        match val.trim().to_ascii_lowercase().as_str() {
-            "italic" | "oblique" => style.italic = true,
-            "normal" => style.italic = false,
-            _ => {}
+        let v = val.trim();
+        if v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique") {
+            style.italic = true;
+        } else if v.eq_ignore_ascii_case("normal") {
+            style.italic = false;
         }
     }
     if let Some((_, val)) = &w.text_decoration {
@@ -2297,12 +2355,15 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, val)) = &w.text_align {
-        match val.trim().to_ascii_lowercase().as_str() {
-            "left" | "start" => style.text_align = TextAlign::Left,
-            "center" => style.text_align = TextAlign::Center,
-            "right" | "end" => style.text_align = TextAlign::Right,
-            "justify" => style.text_align = TextAlign::Justify,
-            _ => {}
+        let v = val.trim();
+        if v.eq_ignore_ascii_case("left") || v.eq_ignore_ascii_case("start") {
+            style.text_align = TextAlign::Left;
+        } else if v.eq_ignore_ascii_case("center") {
+            style.text_align = TextAlign::Center;
+        } else if v.eq_ignore_ascii_case("right") || v.eq_ignore_ascii_case("end") {
+            style.text_align = TextAlign::Right;
+        } else if v.eq_ignore_ascii_case("justify") {
+            style.text_align = TextAlign::Justify;
         }
     }
 
@@ -2364,30 +2425,45 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
     }
 
     if let Some((_, v)) = &w.flex_direction {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "row" => style.flex_direction = FlexDirection::Row,
-            "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
-            "column" => style.flex_direction = FlexDirection::Column,
-            "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("row") {
+            style.flex_direction = FlexDirection::Row;
+        } else if v.eq_ignore_ascii_case("row-reverse") {
+            style.flex_direction = FlexDirection::RowReverse;
+        } else if v.eq_ignore_ascii_case("column") {
+            style.flex_direction = FlexDirection::Column;
+        } else if v.eq_ignore_ascii_case("column-reverse") {
+            style.flex_direction = FlexDirection::ColumnReverse;
         }
     }
     if let Some((_, v)) = &w.flex_wrap {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "nowrap" => style.flex_wrap = FlexWrap::Nowrap,
-            "wrap" | "wrap-reverse" => style.flex_wrap = FlexWrap::Wrap,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("nowrap") {
+            style.flex_wrap = FlexWrap::Nowrap;
+        } else if v.eq_ignore_ascii_case("wrap") || v.eq_ignore_ascii_case("wrap-reverse") {
+            style.flex_wrap = FlexWrap::Wrap;
         }
     }
     if let Some((_, v)) = &w.justify_content {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "flex-start" | "start" | "left" => style.justify_content = JustifyContent::FlexStart,
-            "flex-end" | "end" | "right" => style.justify_content = JustifyContent::FlexEnd,
-            "center" => style.justify_content = JustifyContent::Center,
-            "space-between" => style.justify_content = JustifyContent::SpaceBetween,
-            "space-around" => style.justify_content = JustifyContent::SpaceAround,
-            "space-evenly" => style.justify_content = JustifyContent::SpaceEvenly,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("flex-start")
+            || v.eq_ignore_ascii_case("start")
+            || v.eq_ignore_ascii_case("left")
+        {
+            style.justify_content = JustifyContent::FlexStart;
+        } else if v.eq_ignore_ascii_case("flex-end")
+            || v.eq_ignore_ascii_case("end")
+            || v.eq_ignore_ascii_case("right")
+        {
+            style.justify_content = JustifyContent::FlexEnd;
+        } else if v.eq_ignore_ascii_case("center") {
+            style.justify_content = JustifyContent::Center;
+        } else if v.eq_ignore_ascii_case("space-between") {
+            style.justify_content = JustifyContent::SpaceBetween;
+        } else if v.eq_ignore_ascii_case("space-around") {
+            style.justify_content = JustifyContent::SpaceAround;
+        } else if v.eq_ignore_ascii_case("space-evenly") {
+            style.justify_content = JustifyContent::SpaceEvenly;
         }
     }
     if let Some((_, v)) = &w.align_items {
@@ -2396,13 +2472,23 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, v)) = &w.align_self {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "auto" => style.align_self = AlignSelf::Auto,
-            "stretch" => style.align_self = AlignSelf::Stretch,
-            "flex-start" | "start" | "self-start" => style.align_self = AlignSelf::FlexStart,
-            "flex-end" | "end" | "self-end" => style.align_self = AlignSelf::FlexEnd,
-            "center" => style.align_self = AlignSelf::Center,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("auto") {
+            style.align_self = AlignSelf::Auto;
+        } else if v.eq_ignore_ascii_case("stretch") {
+            style.align_self = AlignSelf::Stretch;
+        } else if v.eq_ignore_ascii_case("flex-start")
+            || v.eq_ignore_ascii_case("start")
+            || v.eq_ignore_ascii_case("self-start")
+        {
+            style.align_self = AlignSelf::FlexStart;
+        } else if v.eq_ignore_ascii_case("flex-end")
+            || v.eq_ignore_ascii_case("end")
+            || v.eq_ignore_ascii_case("self-end")
+        {
+            style.align_self = AlignSelf::FlexEnd;
+        } else if v.eq_ignore_ascii_case("center") {
+            style.align_self = AlignSelf::Center;
         }
     }
     if let Some((_, v)) = &w.flex {
@@ -2450,26 +2536,31 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, v)) = &w.visibility {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "hidden" | "collapse" => style.visibility_hidden = true,
-            "visible" => style.visibility_hidden = false,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse") {
+            style.visibility_hidden = true;
+        } else if v.eq_ignore_ascii_case("visible") {
+            style.visibility_hidden = false;
         }
     }
     if let Some((_, v)) = &w.vertical_align {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "top" | "text-top" => style.vertical_align = VerticalAlign::Top,
-            "middle" | "center" => style.vertical_align = VerticalAlign::Middle,
-            "bottom" | "text-bottom" => style.vertical_align = VerticalAlign::Bottom,
-            "baseline" => style.vertical_align = VerticalAlign::Baseline,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("top") || v.eq_ignore_ascii_case("text-top") {
+            style.vertical_align = VerticalAlign::Top;
+        } else if v.eq_ignore_ascii_case("middle") || v.eq_ignore_ascii_case("center") {
+            style.vertical_align = VerticalAlign::Middle;
+        } else if v.eq_ignore_ascii_case("bottom") || v.eq_ignore_ascii_case("text-bottom") {
+            style.vertical_align = VerticalAlign::Bottom;
+        } else if v.eq_ignore_ascii_case("baseline") {
+            style.vertical_align = VerticalAlign::Baseline;
         }
     }
     if let Some((_, v)) = &w.border_collapse {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "collapse" => style.border_collapse = true,
-            "separate" => style.border_collapse = false,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("collapse") {
+            style.border_collapse = true;
+        } else if v.eq_ignore_ascii_case("separate") {
+            style.border_collapse = false;
         }
     }
     if let Some((_, v)) = &w.border_spacing {
@@ -2490,18 +2581,21 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         style.table_layout_fixed = v.trim().eq_ignore_ascii_case("fixed");
     }
     if let Some((_, v)) = &w.float {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "left" => style.float = Float::Left,
-            "right" => style.float = Float::Right,
-            "none" => style.float = Float::None,
-            _ => {}
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("left") {
+            style.float = Float::Left;
+        } else if v.eq_ignore_ascii_case("right") {
+            style.float = Float::Right;
+        } else if v.eq_ignore_ascii_case("none") {
+            style.float = Float::None;
         }
     }
     let overflow_hidden = |raw: &str| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "hidden" | "clip" | "scroll" | "auto"
-        )
+        let t = raw.trim();
+        t.eq_ignore_ascii_case("hidden")
+            || t.eq_ignore_ascii_case("clip")
+            || t.eq_ignore_ascii_case("scroll")
+            || t.eq_ignore_ascii_case("auto")
     };
     if let Some((_, v)) = &w.overflow {
         style.overflow_hidden = overflow_hidden(v);

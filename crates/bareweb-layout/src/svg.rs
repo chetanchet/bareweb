@@ -54,7 +54,7 @@ pub fn rasterize_svg(doc: &Document, svg_id: NodeId, css_w: Option<i32>, css_h: 
     Some(DecodedImage {
         width: out_w,
         height: out_h,
-        rgba,
+        rgba: std::sync::Arc::from(rgba),
     })
 }
 

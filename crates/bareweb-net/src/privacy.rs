@@ -1,9 +1,16 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::error::{NetError, Result};
 use crate::profile::{RuntimeProfile, COMPAT_USER_AGENT, PRIVACY_USER_AGENT};
 use crate::url::Url;
+
+fn builtin_tracker_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| BUILTIN_TRACKER_DOMAINS.iter().copied().collect())
+}
 
 /// Built-in tracker, telemetry, analytics, ad-network, and fingerprinting domains.
 /// Matched by exact hostname or subdomain suffix (e.g. `foo.doubleclick.net`).
@@ -316,15 +323,42 @@ impl PrivacyPolicy {
         if h.is_empty() {
             return false;
         }
-        if BUILTIN_TRACKER_DOMAINS
-            .iter()
-            .any(|d| domain_matches(&h, d))
-        {
-            return true;
+        let builtin = builtin_tracker_set();
+        let mut suffix = h.as_str();
+        loop {
+            if builtin.contains(suffix) {
+                return true;
+            }
+            match suffix.find('.') {
+                Some(dot) => suffix = &suffix[dot + 1..],
+                None => break,
+            }
         }
-        self.custom_blocked_domains
+        if self.custom_blocked_domains.is_empty() {
+            return false;
+        }
+        if self.custom_blocked_domains.len() <= 16 {
+            return self
+                .custom_blocked_domains
+                .iter()
+                .any(|d| domain_matches(&h, d));
+        }
+        let custom: std::collections::HashSet<&str> = self
+            .custom_blocked_domains
             .iter()
-            .any(|d| domain_matches(&h, d))
+            .map(String::as_str)
+            .collect();
+        let mut suffix = h.as_str();
+        loop {
+            if custom.contains(suffix) {
+                return true;
+            }
+            match suffix.find('.') {
+                Some(dot) => suffix = &suffix[dot + 1..],
+                None => break,
+            }
+        }
+        false
     }
 
     /// Strip known tracking query parameters from `url`, returning `(clean_url, removed_count)`.
@@ -394,6 +428,20 @@ impl PrivacyStats {
         if self.blocked_urls.len() < 1024 {
             self.blocked_urls.push(url.to_string());
         }
+    }
+
+    /// Merge privacy counters from a worker client back into the main session client.
+    pub fn merge(&mut self, other: PrivacyStats) {
+        self.blocked_requests += other.blocked_requests;
+        for u in other.blocked_urls {
+            if self.blocked_urls.len() >= 1024 {
+                break;
+            }
+            self.blocked_urls.push(u);
+        }
+        self.stripped_params += other.stripped_params;
+        self.upgraded_https += other.upgraded_https;
+        self.blocked_third_party_cookies += other.blocked_third_party_cookies;
     }
 }
 
