@@ -551,3 +551,424 @@ fn attach_shadow_open_exposes_shadow_root_queries() {
     assert!(out.contains(r#""form":true"#), "got {out}");
     assert!(out.contains(r#""lightQuery":true"#), "got {out}");
 }
+
+#[test]
+fn storage_local_and_session_are_isolated_by_origin_and_kind() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html("<html><body></body></html>");
+    let mut client = make_client(false);
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://shop.example:8443/app",
+        r#"
+        localStorage.setItem("theme", "dark");
+        sessionStorage.setItem("tab", "cart");
+        localStorage.color = "blue";
+        "#,
+    )
+    .expect("write storage");
+
+    let same = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://shop.example:8443/other",
+            r#"JSON.stringify({
+                local: localStorage.getItem("theme"),
+                session: sessionStorage.getItem("tab"),
+                named: localStorage.getItem("color"),
+                localLen: localStorage.length,
+                sessionLen: sessionStorage.length,
+                localKey: localStorage.key(0),
+                sessionOnlyLocal: sessionStorage.getItem("theme"),
+                localOnlySession: localStorage.getItem("tab"),
+            })"#,
+        )
+        .expect("read same origin");
+    assert!(same.contains(r#""local":"dark""#), "got {same}");
+    assert!(same.contains(r#""session":"cart""#), "got {same}");
+    assert!(same.contains(r#""named":"blue""#), "got {same}");
+    assert!(same.contains(r#""sessionOnlyLocal":null"#), "got {same}");
+    assert!(same.contains(r#""localOnlySession":null"#), "got {same}");
+
+    let other_port = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://shop.example/app",
+            r#"JSON.stringify({
+                local: localStorage.getItem("theme"),
+                session: sessionStorage.getItem("tab"),
+            })"#,
+        )
+        .expect("read default port origin");
+    assert!(other_port.contains(r#""local":null"#), "got {other_port}");
+    assert!(other_port.contains(r#""session":null"#), "got {other_port}");
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://shop.example:8443/app",
+        "localStorage.removeItem('theme'); sessionStorage.clear();",
+    )
+    .expect("mutate storage");
+    let after = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://shop.example:8443/app",
+            "String(localStorage.getItem('theme')) + ':' + sessionStorage.length + ':' + localStorage.getItem('color')",
+        )
+        .expect("read after mutate");
+    assert_eq!(after, "null:0:blue");
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://shop.example:8443/app",
+        "localStorage.clear();",
+    )
+    .expect("clear local");
+    let cleared = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://shop.example:8443/app",
+            "String(localStorage.length)",
+        )
+        .expect("read cleared");
+    assert_eq!(cleared, "0");
+}
+
+#[test]
+fn url_and_search_params_setters_stay_in_sync() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html("<html><body></body></html>");
+    let mut client = make_client(false);
+
+    let res = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/dir/page.html",
+            r#"
+            const u = new URL("https://alice:secret@example.com:8443/a/b?x=1&x=2&y=hi#top");
+            const before = {
+                href: u.href,
+                origin: u.origin,
+                protocol: u.protocol,
+                username: u.username,
+                password: u.password,
+                host: u.host,
+                hostname: u.hostname,
+                port: u.port,
+                pathname: u.pathname,
+                search: u.search,
+                hash: u.hash,
+                xAll: u.searchParams.getAll("x").join(","),
+                json: u.toJSON(),
+            };
+            u.searchParams.set("x", "9");
+            u.searchParams.append("z", "3");
+            u.searchParams.delete("y");
+            const afterParams = { search: u.search, href: u.href, x: u.searchParams.get("x") };
+            u.pathname = "/z";
+            u.hash = "end";
+            u.search = "?q=1";
+            const keys = [];
+            u.searchParams.forEach((v, k) => keys.push(k + "=" + v));
+            const iterated = [];
+            for (const pair of new URLSearchParams([["a","1"],["b","2"]])) iterated.push(pair.join(":"));
+            const fromObj = new URLSearchParams({ foo: "bar", n: 2 });
+            fromObj.sort();
+            JSON.stringify({
+                before,
+                afterParams,
+                path: u.pathname,
+                hash: u.hash,
+                q: u.searchParams.get("q"),
+                keys: keys.join("&"),
+                iterated: iterated.join(","),
+                obj: fromObj.toString(),
+                hasQ: u.searchParams.has("q"),
+                rel: new URL("../next?x=42#top", "https://example.com/dir/page.html").href,
+            });
+            "#,
+        )
+        .expect("url eval");
+
+    assert!(res.contains(r#""username":"alice""#), "got {res}");
+    assert!(res.contains(r#""password":"secret""#), "got {res}");
+    assert!(res.contains(r#""host":"example.com:8443""#), "got {res}");
+    assert!(res.contains(r#""port":"8443""#), "got {res}");
+    assert!(res.contains(r#""xAll":"1,2""#), "got {res}");
+    assert!(res.contains(r#""x":"9""#), "got {res}");
+    assert!(res.contains("z=3"), "got {res}");
+    assert!(res.contains(r#""path":"/z""#), "got {res}");
+    assert!(res.contains(r##""hash":"#end""##), "got {res}");
+    assert!(res.contains(r#""q":"1""#), "got {res}");
+    assert!(res.contains(r#""iterated":"a:1,b:2""#), "got {res}");
+    assert!(res.contains("foo=bar"), "got {res}");
+    assert!(
+        res.contains(r#""rel":"https://example.com/next?x=42#top""#),
+        "got {res}"
+    );
+}
+
+#[test]
+fn history_push_replace_and_popstate_update_location() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html("<html><body></body></html>");
+    let mut client = make_client(false);
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://example.com/app",
+        r#"
+        globalThis.pops = [];
+        window.addEventListener("popstate", (e) => {
+            pops.push((e.state && e.state.page) || "null");
+        });
+        history.pushState({ page: "one" }, "", "/one?x=1#a");
+        history.pushState({ page: "two" }, "", "/two");
+        history.replaceState({ page: "two-b" }, "", "/two-b?y=2");
+        "#,
+    )
+    .expect("history setup");
+
+    let after_push = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/app",
+            "JSON.stringify({ href: location.href, path: location.pathname, search: location.search, hash: location.hash, len: history.length, state: history.state })",
+        )
+        .expect("read after push");
+    assert!(after_push.contains(r#""path":"/two-b""#), "got {after_push}");
+    assert!(after_push.contains(r#""search":"?y=2""#), "got {after_push}");
+    assert!(after_push.contains(r#""len":3"#), "got {after_push}");
+    assert!(after_push.contains(r#""page":"two-b""#), "got {after_push}");
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://example.com/app",
+        "history.back();",
+    )
+    .expect("history back");
+    let after_back = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/app",
+            "JSON.stringify({ path: location.pathname, search: location.search, hash: location.hash, state: history.state, pops })",
+        )
+        .expect("read after back");
+    assert!(after_back.contains(r#""path":"/one""#), "got {after_back}");
+    assert!(after_back.contains(r#""search":"?x=1""#), "got {after_back}");
+    assert!(after_back.contains(r##""hash":"#a""##), "got {after_back}");
+    assert!(after_back.contains(r#""page":"one""#), "got {after_back}");
+    assert!(after_back.contains(r#""pops":["one"]"#), "got {after_back}");
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://example.com/app",
+        "history.forward();",
+    )
+    .expect("history forward");
+    let after_fwd = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/app",
+            "JSON.stringify({ path: location.pathname, pops })",
+        )
+        .expect("read after forward");
+    assert!(after_fwd.contains(r#""path":"/two-b""#), "got {after_fwd}");
+    assert!(after_fwd.contains(r#""pops":["one","two-b"]"#), "got {after_fwd}");
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://example.com/app",
+        "history.go(-2);",
+    )
+    .expect("history go");
+    let after_go = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/app",
+            "location.pathname + '|' + pops.join(',')",
+        )
+        .expect("read after go");
+    assert_eq!(after_go, "/app|one,two-b,null");
+}
+
+#[test]
+fn animation_frame_performance_microtask_and_base64() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html("<html><body></body></html>");
+    let mut client = make_client(false);
+
+    rt.eval(
+        &mut doc,
+        &mut client,
+        "https://example.com/",
+        r#"
+        globalThis.rafTs = -1;
+        globalThis.micro = "no";
+        globalThis.cancelled = false;
+        queueMicrotask(() => { globalThis.micro = "yes"; });
+        const id = requestAnimationFrame((ts) => { globalThis.rafTs = ts; });
+        const cancelId = requestAnimationFrame(() => { globalThis.cancelled = true; });
+        cancelAnimationFrame(cancelId);
+        globalThis.rafId = id;
+        "#,
+    )
+    .expect("schedule raf");
+
+    let micro = rt
+        .eval(&mut doc, &mut client, "https://example.com/", "globalThis.micro")
+        .expect("microtask");
+    assert_eq!(micro, "yes");
+
+    assert!(rt.has_pending_timers());
+    let fired = rt.flush_timers(&mut doc, &mut client, "https://example.com/", 50);
+    assert!(fired >= 1, "expected rAF timer to fire, fired={fired}");
+
+    let out = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/",
+            r#"JSON.stringify({
+                rafTs: globalThis.rafTs,
+                cancelled: globalThis.cancelled,
+                now: performance.now(),
+                enc: btoa("hello"),
+                dec: atob("aGVsbG8="),
+            })"#,
+        )
+        .expect("read raf");
+    assert!(out.contains(r#""cancelled":false"#), "got {out}");
+    assert!(out.contains(r#""enc":"aGVsbG8=""#), "got {out}");
+    assert!(out.contains(r#""dec":"hello""#), "got {out}");
+    assert!(!out.contains(r#""rafTs":-1"#), "rAF should have fired: {out}");
+}
+
+#[test]
+fn observers_custom_event_classlist_and_dataset() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html(
+        r#"<html><body><div id="app" class="root" data-user-id="7" data-role="admin"></div></body></html>"#,
+    );
+    let mut client = make_client(false);
+
+    let setup = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/",
+            r##"
+            const app = document.getElementById("app");
+            globalThis.muts = [];
+            globalThis.resized = 0;
+            globalThis.intersected = 0;
+            globalThis.customDetail = null;
+
+            const mo = new MutationObserver((records) => {
+                for (const rec of records) {
+                    globalThis.muts.push(rec.type + ":" + (rec.attributeName || "") + ":" + rec.addedNodes.length);
+                }
+            });
+            mo.observe(app, { childList: true, attributes: true, characterData: true, subtree: true, attributeOldValue: true });
+
+            const child = document.createElement("span");
+            child.textContent = "hi";
+            app.appendChild(child);
+            app.setAttribute("data-role", "user");
+            child.data = "hello";
+            app.classList.add("active");
+            app.classList.toggle("root");
+            app.classList.replace("active", "ready");
+            const replaced = app.classList.contains("ready") && !app.classList.contains("active");
+            app.dataset.userId = "42";
+            app.dataset.sessionToken = "abc";
+            delete app.dataset.role;
+
+            const ro = new ResizeObserver((entries) => { globalThis.resized = entries.length; globalThis.resizeTarget = entries[0] && entries[0].target === app; });
+            ro.observe(app);
+            const io = new IntersectionObserver((entries) => { globalThis.intersected = entries.length; globalThis.isect = entries[0] && entries[0].isIntersecting; });
+            io.observe(app);
+
+            app.addEventListener("ping", (e) => { globalThis.customDetail = e.detail && e.detail.ok; });
+            app.dispatchEvent(new CustomEvent("ping", { detail: { ok: true }, bubbles: true, cancelable: true }));
+
+            JSON.stringify({
+                replaced,
+                className: app.className,
+                classLen: app.classList.length,
+                classValue: app.classList.value,
+                classStr: app.classList.toString(),
+                userId: app.dataset.userId,
+                dataAttr: app.getAttribute("data-user-id"),
+                tokenAttr: app.getAttribute("data-session-token"),
+                roleGone: app.dataset.role === undefined,
+            });
+            "##,
+        )
+        .expect("observer setup");
+
+    assert!(setup.contains(r#""replaced":true"#), "got {setup}");
+    assert!(setup.contains(r#""className":"ready""#), "got {setup}");
+    assert!(setup.contains(r#""userId":"42""#), "got {setup}");
+    assert!(setup.contains(r#""dataAttr":"42""#), "got {setup}");
+    assert!(setup.contains(r#""tokenAttr":"abc""#), "got {setup}");
+    assert!(setup.contains(r#""roleGone":true"#), "got {setup}");
+
+    let delivered = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/",
+            "JSON.stringify({ muts: globalThis.muts, resized: globalThis.resized, resizeTarget: globalThis.resizeTarget, intersected: globalThis.intersected, isect: globalThis.isect, customDetail: globalThis.customDetail })",
+        )
+        .expect("read observer delivery");
+    assert!(delivered.contains("childList"), "got {delivered}");
+    assert!(delivered.contains("attributes"), "got {delivered}");
+    assert!(delivered.contains(r#""resized":1"#), "got {delivered}");
+    assert!(delivered.contains(r#""resizeTarget":true"#), "got {delivered}");
+    assert!(delivered.contains(r#""intersected":1"#), "got {delivered}");
+    assert!(delivered.contains(r#""isect":true"#), "got {delivered}");
+    assert!(delivered.contains(r#""customDetail":true"#), "got {delivered}");
+}
+
+#[test]
+fn page_load_fires_request_animation_frame() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html(
+        r#"<html><body>
+            <script>
+              window.rafLoaded = false;
+              requestAnimationFrame(() => { window.rafLoaded = true; });
+            </script>
+        </body></html>"#,
+    );
+    let mut client = make_client(false);
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.com/");
+    assert_eq!(stats.scripts_failed, 0, "script failed: {:?}", stats.last_error);
+    let loaded = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            "https://example.com/",
+            "String(window.rafLoaded)",
+        )
+        .expect("read rafLoaded");
+    assert_eq!(loaded, "true");
+}

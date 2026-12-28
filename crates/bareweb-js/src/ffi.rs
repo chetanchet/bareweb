@@ -51,6 +51,7 @@ extern "C" {
     pub fn bw_null() -> JsVal;
     pub fn bw_new_bool(ctx: *mut JsContextRaw, val: c_int) -> JsVal;
     pub fn bw_new_int32(ctx: *mut JsContextRaw, val: i32) -> JsVal;
+    pub fn bw_new_float64(ctx: *mut JsContextRaw, val: f64) -> JsVal;
     pub fn bw_new_string_len(ctx: *mut JsContextRaw, str: *const c_char, len: usize) -> JsVal;
     pub fn bw_new_object(ctx: *mut JsContextRaw) -> JsVal;
     pub fn bw_new_array(ctx: *mut JsContextRaw) -> JsVal;

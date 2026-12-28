@@ -7,8 +7,8 @@ use bareweb_dom::{Document, NodeId, NodeKind};
 use bareweb_net::{HttpClient, NetError, Url};
 
 use crate::ffi::{
-    bw_get_context_opaque, bw_new_array, bw_new_bool, bw_new_c_function_magic, bw_new_int32,
-    bw_new_object, bw_set_context_opaque, bw_set_property_uint32, bw_undefined, js_str, js_to_f64,
+    bw_get_context_opaque, bw_new_array, bw_new_bool, bw_new_c_function_magic, bw_new_float64,
+    bw_new_int32, bw_new_object, bw_set_context_opaque, bw_set_property_uint32, bw_undefined, js_str, js_to_f64,
     js_to_i32, js_to_string_lossy, set_prop, JsContextRaw, JsVal,
 };
 use crate::JsStats;
@@ -112,6 +112,7 @@ pub struct HostState {
     pub console: *mut Vec<String>,
     pub local_storage: *mut StorageStore,
     pub session_storage: *mut StorageStore,
+    pub page_start: Instant,
     pub max_timers: usize,
     pub max_console_entries: usize,
 }
@@ -189,6 +190,8 @@ const OP_ATTACH_SHADOW: c_int = 49;
 const OP_SHADOW_ROOT: c_int = 50;
 const OP_GET_ELEMENT_BY_ID_IN: c_int = 51;
 const OP_SHADOW_MODE: c_int = 52;
+const OP_PERFORMANCE_NOW: c_int = 53;
+const OP_GET_ATTR_NAMES: c_int = 54;
 
 pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
     let host = bw_new_object(ctx);
@@ -245,6 +248,8 @@ pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
         ("shadowRoot", 1, OP_SHADOW_ROOT),
         ("getElementByIdIn", 2, OP_GET_ELEMENT_BY_ID_IN),
         ("shadowMode", 1, OP_SHADOW_MODE),
+        ("performanceNow", 0, OP_PERFORMANCE_NOW),
+        ("getAttrNames", 1, OP_GET_ATTR_NAMES),
     ];
 
     for &(name, arity, op) in defs {
@@ -775,6 +780,28 @@ extern "C" fn native_dispatch(
                     .map(|m| m.as_str())
                     .unwrap_or("");
                 js_str(ctx, mode)
+            }
+            OP_PERFORMANCE_NOW => {
+                let ms = state.page_start.elapsed().as_secs_f64() * 1000.0;
+                bw_new_float64(ctx, ms)
+            }
+            OP_GET_ATTR_NAMES => {
+                let arr = bw_new_array(ctx);
+                if let Some(id) = node_id_arg(ctx, args, 0) {
+                    if let Some(node) = (*state.doc).get(id) {
+                        if let bareweb_dom::NodeKind::Element { attrs, .. } = &node.kind {
+                            for (i, (name, _)) in attrs.iter().enumerate() {
+                                let _ = bw_set_property_uint32(
+                                    ctx,
+                                    arr,
+                                    i as u32,
+                                    js_str(ctx, name),
+                                );
+                            }
+                        }
+                    }
+                }
+                arr
             }
             OP_FETCH => {
                 let raw_url = js_to_string_lossy(ctx, arg(args, 0));
