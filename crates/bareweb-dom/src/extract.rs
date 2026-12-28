@@ -293,7 +293,7 @@ fn is_hidden_node(doc: &Document, id: NodeId) -> bool {
             false
         }
         NodeKind::Comment(_) => true,
-        NodeKind::ShadowRoot { .. } => false,
+        NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => false,
         _ => false,
     }
 }
@@ -306,7 +306,7 @@ fn extract_node(ctx: &mut ExtractCtx<'_>, id: NodeId) {
         return;
     };
     match kind {
-        NodeKind::Document | NodeKind::ShadowRoot { .. } => {
+        NodeKind::Document | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
             let children = ctx.doc.children(id).to_vec();
             for child in children {
                 extract_node(ctx, child);

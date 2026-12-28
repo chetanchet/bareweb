@@ -626,6 +626,7 @@
         constructor(id) {
             nodeIds.set(this, id);
         }
+        get ownerDocument() { return documentObj; }
         get parentNode() {
             const pid = host.parentNode(getNodeId(this));
             return pid < 0 ? null : wrapNode(pid);
@@ -1122,6 +1123,30 @@
         reload() {},
     };
 
+    function makeHTMLDocument(ids) {
+        const html = wrapNode(ids.html);
+        const head = wrapNode(ids.head);
+        const body = wrapNode(ids.body);
+        const doc = {
+            nodeType: 9,
+            nodeName: "#document",
+            documentElement: html,
+            head,
+            body,
+            defaultView: globalThis,
+            implementation: documentObj.implementation,
+            createElement(tag) { return documentObj.createElement(tag); },
+            createTextNode(text) { return documentObj.createTextNode(text); },
+            createComment(text) { return documentObj.createComment(text); },
+            createDocumentFragment() { return documentObj.createDocumentFragment(); },
+            getElementById(id) { return html ? html.querySelector("#" + String(id)) : null; },
+            querySelector(sel) { return html ? html.querySelector(sel) : null; },
+            querySelectorAll(sel) { return html ? html.querySelectorAll(sel) : []; },
+            getElementsByTagName(tag) { return html ? html.getElementsByTagName(tag) : []; },
+        };
+        return doc;
+    }
+
     // --- Document ---
     const documentObj = {
         nodeType: 9,
@@ -1155,6 +1180,12 @@
             if (!sel) return wrapNodeList([]);
             return wrapNodeList(host.querySelectorAll(0, sel));
         },
+        implementation: {
+            createHTMLDocument(title) {
+                const ids = JSON.parse(host.createHtmlDocument(title === undefined ? "" : String(title)));
+                return makeHTMLDocument(ids);
+            },
+        },
         createElement(tag) {
             return wrapNode(host.createElement(String(tag)));
         },
@@ -1163,6 +1194,9 @@
         },
         createComment(text) {
             return wrapNode(host.createComment(String(text)));
+        },
+        createDocumentFragment() {
+            return wrapNode(host.createDocumentFragment());
         },
         createEvent(name) {
             return new Event(name || "");
@@ -1422,6 +1456,195 @@
         measure() {},
         clearMarks() {},
         clearMeasures() {},
+    };
+
+    // --- XMLHttpRequest routed through the same host fetch path as fetch() ---
+    function XMLHttpRequest() {
+        this.readyState = 0;
+        this.status = 0;
+        this.statusText = "";
+        this.responseText = "";
+        this.response = "";
+        this.responseURL = "";
+        this.timeout = 0;
+        this.withCredentials = false;
+        this.onreadystatechange = null;
+        this.onload = null;
+        this.onerror = null;
+        this.onloadend = null;
+        this._method = "GET";
+        this._url = "";
+        this._headers = [];
+        this._listeners = { readystatechange: [], load: [], error: [], loadend: [] };
+        this._aborted = false;
+        this._responseHeaders = [];
+    }
+    XMLHttpRequest.UNSENT = 0;
+    XMLHttpRequest.OPENED = 1;
+    XMLHttpRequest.HEADERS_RECEIVED = 2;
+    XMLHttpRequest.LOADING = 3;
+    XMLHttpRequest.DONE = 4;
+    XMLHttpRequest.prototype.UNSENT = 0;
+    XMLHttpRequest.prototype.OPENED = 1;
+    XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+    XMLHttpRequest.prototype.LOADING = 3;
+    XMLHttpRequest.prototype.DONE = 4;
+    XMLHttpRequest.prototype.open = function (method, url) {
+        this._method = String(method || "GET").toUpperCase();
+        this._url = String(url || "");
+        this.readyState = 1;
+        this._notify("readystatechange");
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+        this._headers.push([String(name), String(value)]);
+    };
+    XMLHttpRequest.prototype.getResponseHeader = function (name) {
+        const key = String(name).toLowerCase();
+        for (let i = 0; i < this._responseHeaders.length; i++) {
+            if (String(this._responseHeaders[i][0]).toLowerCase() === key) {
+                return this._responseHeaders[i][1];
+            }
+        }
+        return null;
+    };
+    XMLHttpRequest.prototype.getAllResponseHeaders = function () {
+        return this._responseHeaders.map((p) => p[0] + ": " + p[1]).join("\r\n");
+    };
+    XMLHttpRequest.prototype.addEventListener = function (type, fn) {
+        const t = String(type);
+        if (!this._listeners[t]) this._listeners[t] = [];
+        if (typeof fn === "function") this._listeners[t].push(fn);
+    };
+    XMLHttpRequest.prototype.removeEventListener = function (type, fn) {
+        const list = this._listeners[String(type)];
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+    };
+    XMLHttpRequest.prototype.abort = function () {
+        this._aborted = true;
+        this.readyState = 0;
+    };
+    XMLHttpRequest.prototype._notify = function (type) {
+        const ev = { type: type, target: this, currentTarget: this };
+        const prop = this["on" + type];
+        if (typeof prop === "function") {
+            try { prop.call(this, ev); } catch (err) { recordDispatchError(err); }
+        }
+        const list = this._listeners[type] || [];
+        for (let i = 0; i < list.length; i++) {
+            try { list[i].call(this, ev); } catch (err) { recordDispatchError(err); }
+        }
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+        if (this._aborted) return;
+        try {
+            const raw = host.fetch(
+                this._url,
+                this._method,
+                JSON.stringify(this._headers),
+                body === undefined || body === null ? null : String(body)
+            );
+            const data = JSON.parse(raw);
+            if (data.error) {
+                this.status = 0;
+                this.statusText = String(data.error);
+                this.readyState = 4;
+                this._notify("readystatechange");
+                this._notify("error");
+                this._notify("loadend");
+                return;
+            }
+            this.status = data.status | 0;
+            this.statusText = data.statusText || "";
+            this.responseText = data.body || "";
+            this.response = this.responseText;
+            this.responseURL = data.url || this._url;
+            this._responseHeaders = Array.isArray(data.headers) ? data.headers : [];
+            this.readyState = 4;
+            this._notify("readystatechange");
+            this._notify("load");
+            this._notify("loadend");
+        } catch (err) {
+            this.status = 0;
+            this.readyState = 4;
+            this._notify("readystatechange");
+            this._notify("error");
+            this._notify("loadend");
+        }
+    };
+
+    function DateTimeFormat(locales, options) {
+        if (!(this instanceof DateTimeFormat)) {
+            return new DateTimeFormat(locales, options);
+        }
+        this._locales = locales;
+        this._options = options && typeof options === "object" ? options : {};
+    }
+    DateTimeFormat.prototype.resolvedOptions = function () {
+        return {
+            locale: "en",
+            calendar: "gregory",
+            numberingSystem: "latn",
+            timeZone: "UTC",
+            hour12: false,
+        };
+    };
+    DateTimeFormat.prototype.format = function (date) {
+        const d = date instanceof Date ? date : new Date(date === undefined ? Date.now() : date);
+        return isNaN(d.getTime()) ? "Invalid Date" : d.toISOString();
+    };
+    const IntlObj = {
+        DateTimeFormat: DateTimeFormat,
+    };
+
+    function getComputedStyleFn(el) {
+        const id = getNodeId(el);
+        const decl = {
+            getPropertyValue(prop) {
+                if (id < 0) return "";
+                return host.getComputedStyle(id, String(prop || "").toLowerCase()) || "";
+            },
+        };
+        return new Proxy(decl, {
+            get(target, prop) {
+                if (typeof prop !== "string" || prop in target) return target[prop];
+                return target.getPropertyValue(camelToKebab(prop));
+            },
+        });
+    }
+
+    function matchMediaFn(query) {
+        const q = String(query || "");
+        return {
+            media: q,
+            matches: false,
+            onchange: null,
+            addListener() {},
+            removeListener() {},
+            addEventListener() {},
+            removeEventListener() {},
+            dispatchEvent() { return true; },
+        };
+    }
+
+    const cryptoObj = {
+        getRandomValues(arr) {
+            if (!arr || typeof arr.length !== "number") {
+                throw new TypeError("Expected an array-like object");
+            }
+            for (let i = 0; i < arr.length; i++) {
+                arr[i] = (Math.random() * 256) & 255;
+            }
+            return arr;
+        },
+        randomUUID() {
+            const hex = [];
+            for (let i = 0; i < 16; i++) hex.push(((Math.random() * 256) & 255).toString(16).padStart(2, "0"));
+            hex[6] = ((parseInt(hex[6], 16) & 0x0f) | 0x40).toString(16).padStart(2, "0");
+            hex[8] = ((parseInt(hex[8], 16) & 0x3f) | 0x80).toString(16).padStart(2, "0");
+            return hex.slice(0, 4).join("") + "-" + hex.slice(4, 6).join("") + "-" + hex.slice(6, 8).join("") + "-" + hex.slice(8, 10).join("") + "-" + hex.slice(10, 16).join("");
+        },
     };
 
     // --- fetch() strictly routed through bareweb-net::HttpClient ---
@@ -2002,6 +2225,15 @@
     windowObj.cancelAnimationFrame = cancelAnimationFrameFn;
     windowObj.performance = performanceObj;
     windowObj.fetch = fetchFn;
+    windowObj.XMLHttpRequest = XMLHttpRequest;
+    windowObj.Intl = IntlObj;
+    windowObj.matchMedia = matchMediaFn;
+    windowObj.getComputedStyle = getComputedStyleFn;
+    windowObj.crypto = cryptoObj;
+    windowObj.HTMLScriptElement = Element;
+    windowObj.HTMLElement = Element;
+    windowObj.defaultView = windowObj;
+    documentObj.defaultView = windowObj;
     windowObj.btoa = btoaFn;
     windowObj.atob = atobFn;
     windowObj.URL = URL;

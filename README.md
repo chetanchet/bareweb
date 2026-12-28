@@ -145,7 +145,7 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 
 ## Privacy & Security
 
-- **JavaScript off by default** in `privacy`. When enabled, QuickJS-ng runs sandboxed: vendored core only (no `quickjs-libc`, filesystem, or process access), a fresh realm per navigation, a 16 MiB heap limit (`--js-mem`), and a 200 ms per-turn timeout (`--js-timeout`).
+- **JavaScript off by default** in `privacy`. When enabled, QuickJS-ng runs sandboxed: vendored core only (no `quickjs-libc`, filesystem, or process access), a fresh realm per navigation, a 16 MiB heap limit (`--js-mem`), and a 2000 ms per-turn timeout (`--js-timeout`).
 - **HTTPS-only by default.** Plain HTTP to non-localhost hosts is refused unless `--allow-http` is passed. TLS verifies certificates, hostname, and SNI.
 - **Tracker/ad blocking and tracking-parameter stripping** on by default; extend with `--blocklist <file>`.
 - **In-memory only.** Cookies, storage, and history are never written to disk. Third-party cookies are blocked and cross-origin `Referer` is suppressed.
@@ -161,7 +161,7 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 | `--no-css` | off | Skip fetching external stylesheets |
 | `--js` / `--no-js` | JS off in `privacy` | Enable / disable sandboxed QuickJS-ng |
 | `--js-mem <mb>` | `16` | QuickJS-ng heap limit in MB |
-| `--js-timeout <ms>` | `200` | QuickJS-ng per-turn timeout in ms |
+| `--js-timeout <ms>` | `2000` | QuickJS-ng per-turn timeout in ms |
 | `--viewport <WxH>` | `1024x768` | Layout viewport dimensions |
 | `-j, --jobs <N>` | `1` | Parallel workers for multi-URL `--dump` (1..=64) |
 | `--timeout <secs>` | `15` | Network timeout in seconds |

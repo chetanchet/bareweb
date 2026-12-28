@@ -972,3 +972,61 @@ fn page_load_fires_request_animation_frame() {
         .expect("read rafLoaded");
     assert_eq!(loaded, "true");
 }
+
+#[test]
+fn xhr_intl_and_dom_ready_populate_table() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.contains("/api/?f=schedule") {
+                r#"{"schedule":[{"title":"PSYREN","time":"14:30"}]}"#
+            } else {
+                "<html></html>"
+            };
+            let ctype = if req.contains("/api/") {
+                "application/json"
+            } else {
+                "text/html"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut doc = parse_html(
+        r#"<html><body><table id="schedule-table"></table></body></html>"#,
+    );
+    let mut client = make_client(true);
+    let base_url = format!("http://127.0.0.1:{}/", addr.port());
+    let out = rt
+        .eval(
+            &mut doc,
+            &mut client,
+            &base_url,
+            r#"
+            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            const xhr = new XMLHttpRequest();
+            xhr.open("GET", "/api/?f=schedule&tz=" + tz);
+            xhr.onload = function () {
+              const data = JSON.parse(xhr.responseText);
+              document.getElementById("schedule-table").innerHTML =
+                "<tr><td>" + data.schedule[0].title + "</td><td>" + data.schedule[0].time + "</td></tr>";
+            };
+            xhr.send();
+            document.getElementById("schedule-table").textContent + "|" + xhr.readyState + "|" + xhr.status;
+            "#,
+        )
+        .expect("xhr eval");
+    let _ = handle.join();
+    assert!(out.contains("PSYREN"), "got {out}");
+    assert!(out.contains("14:30"), "got {out}");
+    assert!(out.contains("|4|200"), "got {out}");
+}

@@ -3,7 +3,7 @@ use std::os::raw::{c_int, c_void};
 use std::slice;
 use std::time::{Duration, Instant};
 
-use bareweb_dom::{Document, NodeId, NodeKind};
+use bareweb_dom::{ComputedStyle, Document, NodeId, NodeKind};
 use bareweb_net::{HttpClient, NetError, Url};
 
 use crate::ffi::{
@@ -192,6 +192,9 @@ const OP_GET_ELEMENT_BY_ID_IN: c_int = 51;
 const OP_SHADOW_MODE: c_int = 52;
 const OP_PERFORMANCE_NOW: c_int = 53;
 const OP_GET_ATTR_NAMES: c_int = 54;
+const OP_CREATE_DOCUMENT_FRAGMENT: c_int = 55;
+const OP_CREATE_HTML_DOCUMENT: c_int = 56;
+const OP_GET_COMPUTED_STYLE: c_int = 57;
 
 pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
     let host = bw_new_object(ctx);
@@ -250,6 +253,9 @@ pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
         ("shadowMode", 1, OP_SHADOW_MODE),
         ("performanceNow", 0, OP_PERFORMANCE_NOW),
         ("getAttrNames", 1, OP_GET_ATTR_NAMES),
+        ("createDocumentFragment", 0, OP_CREATE_DOCUMENT_FRAGMENT),
+        ("createHtmlDocument", 1, OP_CREATE_HTML_DOCUMENT),
+        ("getComputedStyle", 2, OP_GET_COMPUTED_STYLE),
     ];
 
     for &(name, arity, op) in defs {
@@ -342,6 +348,27 @@ extern "C" fn native_dispatch(
                 let id = (*state.doc).add_node(None, NodeKind::Comment(text));
                 bw_new_int32(ctx, id.0 as i32)
             }
+            OP_CREATE_DOCUMENT_FRAGMENT => {
+                let id = (*state.doc).create_document_fragment();
+                bw_new_int32(ctx, id.0 as i32)
+            }
+            OP_CREATE_HTML_DOCUMENT => {
+                let title = js_to_string_lossy(ctx, arg(args, 0));
+                let (html, head, body) = (*state.doc).create_html_document(&title);
+                let json = format!(
+                    "{{\"html\":{},\"head\":{},\"body\":{}}}",
+                    html.0, head.0, body.0
+                );
+                js_str(ctx, &json)
+            }
+            OP_GET_COMPUTED_STYLE => {
+                let prop = js_to_string_lossy(ctx, arg(args, 1)).to_ascii_lowercase();
+                let value = node_id_arg(ctx, args, 0)
+                    .and_then(|id| (*state.doc).get(id).and_then(|n| n.computed()))
+                    .map(|style| computed_style_value(style, &prop))
+                    .unwrap_or_default();
+                js_str(ctx, &value)
+            }
             OP_DOCUMENT_ELEMENT => {
                 let id = (*state.doc)
                     .document_element()
@@ -376,7 +403,7 @@ extern "C" fn native_dispatch(
                     Some(NodeKind::Element { .. }) => 1,
                     Some(NodeKind::Text(_)) => 3,
                     Some(NodeKind::Comment(_)) => 8,
-                    Some(NodeKind::ShadowRoot { .. }) => 11,
+                    Some(NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment) => 11,
                     None => 0,
                 };
                 bw_new_int32(ctx, t)
@@ -1041,6 +1068,38 @@ fn parse_header_pairs_json(input: &str) -> Vec<(String, String)> {
         out.push((k, v));
     }
     out
+}
+
+fn computed_style_value(style: &ComputedStyle, prop: &str) -> String {
+    match prop {
+        "display" => style.display.as_css().to_string(),
+        "visibility" => {
+            if style.visibility_hidden {
+                "hidden".into()
+            } else {
+                "visible".into()
+            }
+        }
+        "color" => format!("rgb({}, {}, {})", style.color.r, style.color.g, style.color.b),
+        "font-size" => format!("{}px", style.font_size),
+        "width" => style
+            .width
+            .map(|w| format!("{w}px"))
+            .unwrap_or_else(|| "auto".into()),
+        "height" => style
+            .height
+            .map(|h| format!("{h}px"))
+            .unwrap_or_else(|| "auto".into()),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            if style.overflow_hidden {
+                "hidden".into()
+            } else {
+                "visible".into()
+            }
+        }
+        "opacity" => "1".into(),
+        _ => String::new(),
+    }
 }
 
 fn parse_json_string(bytes: &[u8], i: &mut usize) -> Option<String> {
