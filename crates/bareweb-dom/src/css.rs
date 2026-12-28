@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::dom::{Document, Node, NodeId, NodeKind};
 
 /// RGBA8 color value.
@@ -252,6 +254,48 @@ impl Default for TextAlign {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+impl Default for TextTransform {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl TextTransform {
+    pub fn apply(self, text: &str) -> String {
+        match self {
+            Self::None => text.to_string(),
+            Self::Uppercase => text.to_uppercase(),
+            Self::Lowercase => text.to_lowercase(),
+            Self::Capitalize => {
+                let mut out = String::with_capacity(text.len());
+                let mut start = true;
+                for ch in text.chars() {
+                    if ch.is_whitespace() {
+                        start = true;
+                        out.push(ch);
+                    } else if start {
+                        for u in ch.to_uppercase() {
+                            out.push(u);
+                        }
+                        start = false;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
 /// Generic CSS font family used by layout and (with `--features visual`) system fonts.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FontFamily {
@@ -421,6 +465,24 @@ pub struct ComputedStyle {
     pub border_radius: CssLen,
     /// Flex/grid item `order` (default 0). Lower values are laid out first.
     pub order: i32,
+    pub text_transform: TextTransform,
+    pub letter_spacing: f32,
+    /// Used line-height in CSS pixels. `None` means `normal`.
+    pub line_height: Option<f32>,
+    pub border_color: Color,
+    pub border_top_width: f32,
+    pub border_right_width: f32,
+    pub border_bottom_width: f32,
+    pub border_left_width: f32,
+    pub max_width: Option<f32>,
+    pub max_width_pct: Option<f32>,
+    pub margin_left_auto: bool,
+    pub margin_right_auto: bool,
+    pub white_space_nowrap: bool,
+    pub min_width: Option<f32>,
+    pub min_width_pct: Option<f32>,
+    /// Inherited CSS custom properties (`--name` → specified/computed value).
+    pub custom_properties: HashMap<String, String>,
 }
 
 impl Default for ComputedStyle {
@@ -479,6 +541,22 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             border_radius: CssLen::Px(0.0),
             order: 0,
+            text_transform: TextTransform::None,
+            letter_spacing: 0.0,
+            line_height: None,
+            border_color: Color::BLACK,
+            border_top_width: 0.0,
+            border_right_width: 0.0,
+            border_bottom_width: 0.0,
+            border_left_width: 0.0,
+            max_width: None,
+            max_width_pct: None,
+            margin_left_auto: false,
+            margin_right_auto: false,
+            white_space_nowrap: false,
+            min_width: None,
+            min_width_pct: None,
+            custom_properties: HashMap::new(),
         }
     }
 }
@@ -498,12 +576,28 @@ pub(crate) enum AttrMatch {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum PseudoClass {
+    Root,
+    Link,
+    Visited,
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    NthChild { a: i32, b: i32 },
+    NthLastChild { a: i32, b: i32 },
+    Not(Vec<ComplexSelector>),
+    Is(Vec<ComplexSelector>),
+    Where(Vec<ComplexSelector>),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct SimpleSelector {
     pub tag: Option<String>,
     pub universal: bool,
     pub id: Option<String>,
     pub classes: Vec<String>,
-    pub attrs: Vec<(String, AttrMatch)>,
+    pub attrs: Vec<(String, AttrMatch, bool)>,
+    pub pseudos: Vec<PseudoClass>,
     /// True if selector contains unsupported dynamic/pseudo-element qualifiers (e.g. `:hover`).
     pub unmatchable_dynamic: bool,
 }
@@ -516,6 +610,7 @@ impl SimpleSelector {
             id: None,
             classes: Vec::new(),
             attrs: Vec::new(),
+            pseudos: Vec::new(),
             unmatchable_dynamic: false,
         }
     }
@@ -526,13 +621,32 @@ impl SimpleSelector {
             && self.id.is_none()
             && self.classes.is_empty()
             && self.attrs.is_empty()
+            && self.pseudos.is_empty()
             && !self.unmatchable_dynamic
     }
 
     fn specificity(&self) -> (u32, u32, u32) {
-        let ids = u32::from(self.id.is_some());
-        let classes = (self.classes.len() + self.attrs.len()) as u32;
-        let tags = u32::from(self.tag.is_some());
+        let mut ids = u32::from(self.id.is_some());
+        let mut classes = (self.classes.len() + self.attrs.len()) as u32;
+        let mut tags = u32::from(self.tag.is_some());
+        for pseudo in &self.pseudos {
+            match pseudo {
+                PseudoClass::Where(_) => {}
+                PseudoClass::Not(list) | PseudoClass::Is(list) => {
+                    let mut best = (0u32, 0u32, 0u32);
+                    for sel in list {
+                        let s = sel.specificity();
+                        if s > best {
+                            best = s;
+                        }
+                    }
+                    ids += best.0;
+                    classes += best.1;
+                    tags += best.2;
+                }
+                _ => classes += 1,
+            }
+        }
         (ids, classes, tags)
     }
 }
@@ -723,8 +837,8 @@ fn parse_simple_selector(input: &str, start: usize) -> (SimpleSelector, usize) {
                 };
                 let inside = input[i..end].trim();
                 i = end + 1;
-                if let Some((attr_name, matcher)) = parse_attr_selector(inside) {
-                    sel.attrs.push((attr_name, matcher));
+                if let Some((attr_name, matcher, insensitive)) = parse_attr_selector(inside) {
+                    sel.attrs.push((attr_name, matcher, insensitive));
                 } else {
                     sel.unmatchable_dynamic = true;
                 }
@@ -741,10 +855,11 @@ fn parse_simple_selector(input: &str, start: usize) -> (SimpleSelector, usize) {
                     i += 1;
                 }
                 let name = input[s..i].to_ascii_lowercase();
-                // Skip optional functional args like :not(...)
+                let mut functional = None;
                 if i < len && bytes[i] == b'(' {
                     let mut depth = 1usize;
                     i += 1;
+                    let arg_start = i;
                     while i < len && depth > 0 {
                         if bytes[i] == b'(' {
                             depth += 1;
@@ -753,11 +868,12 @@ fn parse_simple_selector(input: &str, start: usize) -> (SimpleSelector, usize) {
                         }
                         i += 1;
                     }
+                    let arg_end = i.saturating_sub(1);
+                    functional = Some(input[arg_start..arg_end].trim());
                 }
-                // Treat pseudo-elements and interactive/unknown pseudo-classes as non-matching statically.
-                if is_pseudo_el
-                    || !matches!(name.as_str(), "link" | "root")
-                {
+                if is_pseudo_el {
+                    sel.unmatchable_dynamic = true;
+                } else if !apply_pseudo_class(&mut sel, &name, functional) {
                     sel.unmatchable_dynamic = true;
                 }
             }
@@ -777,15 +893,24 @@ fn parse_simple_selector(input: &str, start: usize) -> (SimpleSelector, usize) {
     (sel, i)
 }
 
-fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch)> {
+fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch, bool)> {
+    let mut raw = inside.trim();
+    let mut insensitive = false;
+    if raw.len() >= 2 {
+        let tail = raw[raw.len() - 2..].to_ascii_lowercase();
+        if tail == " i" || tail == " s" {
+            insensitive = tail == " i";
+            raw = raw[..raw.len() - 2].trim();
+        }
+    }
     let ops = ["~=", "^=", "$=", "*=", "="];
     for op in ops {
-        if let Some(pos) = inside.find(op) {
-            let name = inside[..pos].trim().to_ascii_lowercase();
+        if let Some(pos) = raw.find(op) {
+            let name = raw[..pos].trim().to_ascii_lowercase();
             if name.is_empty() {
                 return None;
             }
-            let raw_val = inside[pos + op.len()..].trim();
+            let raw_val = raw[pos + op.len()..].trim();
             let val = strip_quotes(raw_val).to_string();
             let matcher = match op {
                 "=" => AttrMatch::Equals(val),
@@ -795,15 +920,139 @@ fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch)> {
                 "*=" => AttrMatch::Contains(val),
                 _ => unreachable!(),
             };
-            return Some((name, matcher));
+            return Some((name, matcher, insensitive));
         }
     }
-    let name = inside.trim().to_ascii_lowercase();
+    let name = raw.trim().to_ascii_lowercase();
     if name.is_empty() {
         None
     } else {
-        Some((name, AttrMatch::Exists))
+        Some((name, AttrMatch::Exists, insensitive))
     }
+}
+
+fn apply_pseudo_class(sel: &mut SimpleSelector, name: &str, functional: Option<&str>) -> bool {
+    match name {
+        "root" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Root);
+            true
+        }
+        "link" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Link);
+            true
+        }
+        "visited" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Visited);
+            true
+        }
+        "first-child" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::FirstChild);
+            true
+        }
+        "last-child" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::LastChild);
+            true
+        }
+        "only-child" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::OnlyChild);
+            true
+        }
+        "nth-child" => {
+            if let Some(arg) = functional.and_then(parse_nth) {
+                sel.pseudos.push(PseudoClass::NthChild { a: arg.0, b: arg.1 });
+                true
+            } else {
+                false
+            }
+        }
+        "nth-last-child" => {
+            if let Some(arg) = functional.and_then(parse_nth) {
+                sel.pseudos
+                    .push(PseudoClass::NthLastChild { a: arg.0, b: arg.1 });
+                true
+            } else {
+                false
+            }
+        }
+        "not" => {
+            if let Some(arg) = functional {
+                let list = parse_selector_list(arg);
+                if list.is_empty() {
+                    false
+                } else {
+                    sel.pseudos.push(PseudoClass::Not(list));
+                    true
+                }
+            } else {
+                false
+            }
+        }
+        "is" => {
+            if let Some(arg) = functional {
+                let list = parse_selector_list(arg);
+                if list.is_empty() {
+                    false
+                } else {
+                    sel.pseudos.push(PseudoClass::Is(list));
+                    true
+                }
+            } else {
+                false
+            }
+        }
+        "where" => {
+            if let Some(arg) = functional {
+                let list = parse_selector_list(arg);
+                if list.is_empty() {
+                    false
+                } else {
+                    sel.pseudos.push(PseudoClass::Where(list));
+                    true
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn parse_nth(raw: &str) -> Option<(i32, i32)> {
+    let s = raw.trim().to_ascii_lowercase().replace(' ', "");
+    if s == "odd" {
+        return Some((2, 1));
+    }
+    if s == "even" {
+        return Some((2, 0));
+    }
+    if let Some(n) = s.strip_suffix('n') {
+        let a = if n.is_empty() || n == "+" {
+            1
+        } else if n == "-" {
+            -1
+        } else {
+            n.parse().ok()?
+        };
+        return Some((a, 0));
+    }
+    if let Some(pos) = s.find('n') {
+        let a_raw = &s[..pos];
+        let a = if a_raw.is_empty() || a_raw == "+" {
+            1
+        } else if a_raw == "-" {
+            -1
+        } else {
+            a_raw.parse().ok()?
+        };
+        let b_raw = &s[pos + 1..];
+        let b = if b_raw.is_empty() {
+            0
+        } else {
+            b_raw.parse().ok()?
+        };
+        return Some((a, b));
+    }
+    s.parse::<i32>().ok().map(|b| (0, b))
 }
 
 #[inline]
@@ -921,23 +1170,123 @@ fn matches_simple(doc: &Document, node_id: NodeId, sel: &SimpleSelector) -> bool
             }
         }
     }
-    for (attr_name, matcher) in &sel.attrs {
+    for (attr_name, matcher, insensitive) in &sel.attrs {
         let Some((_, actual)) = attrs.iter().find(|(k, _)| k == attr_name) else {
             return false;
         };
-        let ok = match matcher {
-            AttrMatch::Exists => true,
-            AttrMatch::Equals(v) => actual == v,
-            AttrMatch::Includes(v) => actual.split_ascii_whitespace().any(|w| w == v),
-            AttrMatch::Prefix(v) => !v.is_empty() && actual.starts_with(v.as_str()),
-            AttrMatch::Suffix(v) => !v.is_empty() && actual.ends_with(v.as_str()),
-            AttrMatch::Contains(v) => !v.is_empty() && actual.contains(v.as_str()),
-        };
+        let ok = attr_matches(actual, matcher, *insensitive);
         if !ok {
             return false;
         }
     }
+    for pseudo in &sel.pseudos {
+        if !matches_pseudo(doc, node_id, tag, attrs, pseudo) {
+            return false;
+        }
+    }
     true
+}
+
+fn attr_matches(actual: &str, matcher: &AttrMatch, insensitive: bool) -> bool {
+    let left = if insensitive {
+        actual.to_ascii_lowercase()
+    } else {
+        actual.to_string()
+    };
+    let norm = |v: &str| {
+        if insensitive {
+            v.to_ascii_lowercase()
+        } else {
+            v.to_string()
+        }
+    };
+    match matcher {
+        AttrMatch::Exists => true,
+        AttrMatch::Equals(v) => left == norm(v),
+        AttrMatch::Includes(v) => {
+            let needle = norm(v);
+            left.split_ascii_whitespace().any(|w| w == needle)
+        }
+        AttrMatch::Prefix(v) => {
+            let needle = norm(v);
+            !needle.is_empty() && left.starts_with(&needle)
+        }
+        AttrMatch::Suffix(v) => {
+            let needle = norm(v);
+            !needle.is_empty() && left.ends_with(&needle)
+        }
+        AttrMatch::Contains(v) => {
+            let needle = norm(v);
+            !needle.is_empty() && left.contains(&needle)
+        }
+    }
+}
+
+fn matches_pseudo(
+    doc: &Document,
+    node_id: NodeId,
+    tag: &str,
+    attrs: &[(String, String)],
+    pseudo: &PseudoClass,
+) -> bool {
+    match pseudo {
+        PseudoClass::Root => doc.document_element() == Some(node_id),
+        PseudoClass::Link | PseudoClass::Visited => {
+            matches!(tag, "a" | "area" | "link")
+                && attrs.iter().any(|(k, v)| k == "href" && !v.is_empty())
+        }
+        PseudoClass::FirstChild => element_index(doc, node_id) == Some(1),
+        PseudoClass::LastChild => {
+            element_index(doc, node_id) == element_sibling_count(doc, node_id) && element_sibling_count(doc, node_id).is_some()
+        }
+        PseudoClass::OnlyChild => element_sibling_count(doc, node_id) == Some(1),
+        PseudoClass::NthChild { a, b } => element_index(doc, node_id)
+            .map(|idx| nth_matches(*a, *b, idx as i32))
+            .unwrap_or(false),
+        PseudoClass::NthLastChild { a, b } => {
+            match (element_index(doc, node_id), element_sibling_count(doc, node_id)) {
+                (Some(idx), Some(count)) => nth_matches(*a, *b, (count - idx + 1) as i32),
+                _ => false,
+            }
+        }
+        PseudoClass::Not(list) => !list.iter().any(|sel| matches_complex(doc, node_id, sel)),
+        PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            list.iter().any(|sel| matches_complex(doc, node_id, sel))
+        }
+    }
+}
+
+fn nth_matches(a: i32, b: i32, index: i32) -> bool {
+    if a == 0 {
+        index == b
+    } else {
+        let delta = index - b;
+        delta % a == 0 && delta / a >= 0
+    }
+}
+
+fn element_index(doc: &Document, node_id: NodeId) -> Option<usize> {
+    let parent = doc.parent(node_id)?;
+    let mut idx = 0usize;
+    for &cid in doc.children(parent) {
+        if matches!(doc.get(cid).map(|n| &n.kind), Some(NodeKind::Element { .. })) {
+            idx += 1;
+            if cid == node_id {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn element_sibling_count(doc: &Document, node_id: NodeId) -> Option<usize> {
+    let parent = doc.parent(node_id)?;
+    Some(
+        doc.children(parent)
+            .iter()
+            .filter(|&&cid| matches!(doc.get(cid).map(|n| &n.kind), Some(NodeKind::Element { .. })))
+            .count(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1585,22 @@ struct WinnerMap {
     opacity: Option<(Priority, String)>,
     border_radius: Option<(Priority, String)>,
     order: Option<(Priority, String)>,
+    text_transform: Option<(Priority, String)>,
+    letter_spacing: Option<(Priority, String)>,
+    line_height: Option<(Priority, String)>,
+    border_color: Option<(Priority, String)>,
+    border_top: Option<(Priority, String)>,
+    border_right: Option<(Priority, String)>,
+    border_bottom: Option<(Priority, String)>,
+    border_left: Option<(Priority, String)>,
+    border_top_width: Option<(Priority, String)>,
+    border_right_width: Option<(Priority, String)>,
+    border_bottom_width: Option<(Priority, String)>,
+    border_left_width: Option<(Priority, String)>,
+    max_width: Option<(Priority, String)>,
+    min_width: Option<(Priority, String)>,
+    white_space: Option<(Priority, String)>,
+    custom: HashMap<String, (Priority, String)>,
 }
 
 impl WinnerMap {
@@ -1327,9 +1692,22 @@ impl WinnerMap {
             "clip" => Self::set(&mut self.clip, prio, v),
             "clip-path" => Self::set(&mut self.clip_path, prio, v),
             "border-width" => Self::set(&mut self.border_width, prio, v),
-            "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
-                Self::set(&mut self.border, prio, v)
-            }
+            "border" => Self::set(&mut self.border, prio, v),
+            "border-top" => Self::set(&mut self.border_top, prio, v),
+            "border-right" => Self::set(&mut self.border_right, prio, v),
+            "border-bottom" => Self::set(&mut self.border_bottom, prio, v),
+            "border-left" => Self::set(&mut self.border_left, prio, v),
+            "border-top-width" => Self::set(&mut self.border_top_width, prio, v),
+            "border-right-width" => Self::set(&mut self.border_right_width, prio, v),
+            "border-bottom-width" => Self::set(&mut self.border_bottom_width, prio, v),
+            "border-left-width" => Self::set(&mut self.border_left_width, prio, v),
+            "border-color" => Self::set(&mut self.border_color, prio, v),
+            "max-width" => Self::set(&mut self.max_width, prio, v),
+            "min-width" => Self::set(&mut self.min_width, prio, v),
+            "white-space" => Self::set(&mut self.white_space, prio, v),
+            "text-transform" => Self::set(&mut self.text_transform, prio, v),
+            "letter-spacing" => Self::set(&mut self.letter_spacing, prio, v),
+            "line-height" => Self::set(&mut self.line_height, prio, v),
             "grid-template-columns" => Self::set(&mut self.grid_template_columns, prio, v),
             "grid-column" => Self::set(&mut self.grid_column, prio, v),
             "grid-column-start" => Self::set(&mut self.grid_column_start, prio, v),
@@ -1344,6 +1722,12 @@ impl WinnerMap {
             "opacity" => Self::set(&mut self.opacity, prio, v),
             "border-radius" => Self::set(&mut self.border_radius, prio, v),
             "order" => Self::set(&mut self.order, prio, v),
+            other if other.starts_with("--") => {
+                let slot = self.custom.entry(other.to_string()).or_insert((prio, v.to_string()));
+                if prio >= slot.0 {
+                    *slot = (prio, v.to_string());
+                }
+            }
             "flex-flow" => {
                 for token in v.split_ascii_whitespace() {
                     let t = token.to_ascii_lowercase();
@@ -1466,7 +1850,9 @@ pub fn apply_styles_for_viewport(
             }
         }
 
-        apply_winners(&mut style, &winners, parent_style.font_size);
+        apply_custom_properties(&mut style, &winners);
+        let resolved = resolve_winner_vars(&winners, &style.custom_properties);
+        apply_winners(&mut style, &resolved, parent_style.font_size);
 
         if let Some(NodeKind::Element { computed, .. }) =
             doc.get_mut(node_id).map(|n| &mut n.kind)
@@ -1495,6 +1881,11 @@ fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> Com
         italic: parent.italic,
         underline: parent.underline,
         text_align: parent.text_align,
+        text_transform: parent.text_transform,
+        letter_spacing: parent.letter_spacing,
+        line_height: parent.line_height,
+        white_space_nowrap: parent.white_space_nowrap,
+        custom_properties: parent.custom_properties.clone(),
         visibility_hidden: parent.visibility_hidden,
         border_collapse: parent.border_collapse,
         border_spacing_h: parent.border_spacing_h,
@@ -1763,7 +2154,11 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, v)) = &w.margin_right {
-        if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+        if v.trim().eq_ignore_ascii_case("auto") {
+            style.margin_right_auto = true;
+            style.margin_right = 0.0;
+        } else if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.margin_right_auto = false;
             style.margin_right = px;
         }
     }
@@ -1773,7 +2168,11 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         }
     }
     if let Some((_, v)) = &w.margin_left {
-        if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+        if v.trim().eq_ignore_ascii_case("auto") {
+            style.margin_left_auto = true;
+            style.margin_left = 0.0;
+        } else if let Some(px) = parse_length(v, elem_fs, 16.0, 800.0) {
+            style.margin_left_auto = false;
             style.margin_left = px;
         }
     }
@@ -1969,16 +2368,6 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             style.clip_hidden = true;
         }
     }
-    if let Some((_, v)) = &w.border_width {
-        if let Some(px) = parse_border_width_token(v, elem_fs) {
-            style.border_width = px;
-        }
-    }
-    if let Some((_, v)) = &w.border {
-        if let Some(px) = parse_border_shorthand_width(v, elem_fs) {
-            style.border_width = px;
-        }
-    }
     if let Some((_, v)) = &w.grid_template_columns {
         style.grid_template_columns = parse_track_list(v);
     }
@@ -2049,6 +2438,327 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             style.order = n;
         }
     }
+    if let Some((_, v)) = &w.text_transform {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "uppercase" => style.text_transform = TextTransform::Uppercase,
+            "lowercase" => style.text_transform = TextTransform::Lowercase,
+            "capitalize" => style.text_transform = TextTransform::Capitalize,
+            "none" => style.text_transform = TextTransform::None,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.letter_spacing {
+        if v.trim().eq_ignore_ascii_case("normal") {
+            style.letter_spacing = 0.0;
+        } else if let Some(px) = parse_length(v, elem_fs, 16.0, elem_fs) {
+            style.letter_spacing = px;
+        }
+    }
+    if let Some((_, v)) = &w.line_height {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("normal") {
+            style.line_height = None;
+        } else if let Ok(n) = t.parse::<f32>() {
+            if n.is_finite() && n > 0.0 {
+                style.line_height = Some(n * elem_fs);
+            }
+        } else if let Some(px) = parse_length(t, elem_fs, 16.0, elem_fs) {
+            style.line_height = Some(px.max(0.0));
+        }
+    }
+    if let Some((_, v)) = &w.max_width {
+        apply_specified_size(
+            v,
+            elem_fs,
+            800.0,
+            &mut style.max_width,
+            &mut style.max_width_pct,
+        );
+    }
+    if let Some((_, v)) = &w.min_width {
+        apply_specified_size(
+            v,
+            elem_fs,
+            800.0,
+            &mut style.min_width,
+            &mut style.min_width_pct,
+        );
+    }
+    if let Some((_, v)) = &w.white_space {
+        let t = v.trim().to_ascii_lowercase();
+        style.white_space_nowrap = matches!(t.as_str(), "nowrap" | "pre");
+    }
+    if let Some((_, v)) = &w.border_color {
+        if let Some(c) = parse_color(v.split_ascii_whitespace().next().unwrap_or(v)) {
+            style.border_color = c;
+        }
+    }
+    if let Some((_, v)) = &w.border {
+        apply_border_shorthand(style, v, elem_fs, true, true, true, true);
+    }
+    if let Some((_, v)) = &w.border_top {
+        apply_border_shorthand(style, v, elem_fs, true, false, false, false);
+    }
+    if let Some((_, v)) = &w.border_right {
+        apply_border_shorthand(style, v, elem_fs, false, true, false, false);
+    }
+    if let Some((_, v)) = &w.border_bottom {
+        apply_border_shorthand(style, v, elem_fs, false, false, true, false);
+    }
+    if let Some((_, v)) = &w.border_left {
+        apply_border_shorthand(style, v, elem_fs, false, false, false, true);
+    }
+    if let Some((_, v)) = &w.border_width {
+        if let Some(px) = parse_border_width_token(v, elem_fs) {
+            style.border_top_width = px;
+            style.border_right_width = px;
+            style.border_bottom_width = px;
+            style.border_left_width = px;
+            style.border_width = px;
+        }
+    }
+    if let Some((_, v)) = &w.border_top_width {
+        if let Some(px) = parse_border_width_token(v, elem_fs) {
+            style.border_top_width = px;
+        }
+    }
+    if let Some((_, v)) = &w.border_right_width {
+        if let Some(px) = parse_border_width_token(v, elem_fs) {
+            style.border_right_width = px;
+        }
+    }
+    if let Some((_, v)) = &w.border_bottom_width {
+        if let Some(px) = parse_border_width_token(v, elem_fs) {
+            style.border_bottom_width = px;
+        }
+    }
+    if let Some((_, v)) = &w.border_left_width {
+        if let Some(px) = parse_border_width_token(v, elem_fs) {
+            style.border_left_width = px;
+        }
+    }
+    style.border_width = style
+        .border_top_width
+        .max(style.border_right_width)
+        .max(style.border_bottom_width)
+        .max(style.border_left_width)
+        .max(style.border_width);
+}
+
+fn apply_border_shorthand(
+    style: &mut ComputedStyle,
+    val: &str,
+    elem_fs: f32,
+    top: bool,
+    right: bool,
+    bottom: bool,
+    left: bool,
+) {
+    let lower = val.trim().to_ascii_lowercase();
+    if lower == "none" || lower == "hidden" {
+        if top {
+            style.border_top_width = 0.0;
+        }
+        if right {
+            style.border_right_width = 0.0;
+        }
+        if bottom {
+            style.border_bottom_width = 0.0;
+        }
+        if left {
+            style.border_left_width = 0.0;
+        }
+        return;
+    }
+    let mut width = None;
+    for token in val.split_ascii_whitespace() {
+        if width.is_none() {
+            if let Some(px) = parse_border_width_token(token, elem_fs) {
+                width = Some(px);
+                continue;
+            }
+        }
+        if let Some(c) = parse_color(token) {
+            style.border_color = c;
+        }
+    }
+    let px = width.unwrap_or(3.0);
+    if top {
+        style.border_top_width = px;
+    }
+    if right {
+        style.border_right_width = px;
+    }
+    if bottom {
+        style.border_bottom_width = px;
+    }
+    if left {
+        style.border_left_width = px;
+    }
+}
+
+fn apply_custom_properties(style: &mut ComputedStyle, winners: &WinnerMap) {
+    for (name, (_, value)) in &winners.custom {
+        style
+            .custom_properties
+            .insert(name.clone(), value.clone());
+    }
+    let names: Vec<String> = style.custom_properties.keys().cloned().collect();
+    for name in names {
+        if let Some(raw) = style.custom_properties.get(&name).cloned() {
+            if let Some(resolved) = resolve_css_vars(&raw, &style.custom_properties, 0) {
+                style.custom_properties.insert(name, resolved);
+            }
+        }
+    }
+}
+
+fn resolve_winner_vars(winners: &WinnerMap, props: &HashMap<String, String>) -> WinnerMap {
+    let mut out = WinnerMap::default();
+    macro_rules! resolve_slot {
+        ($field:ident) => {
+            if let Some((prio, val)) = &winners.$field {
+                let resolved = resolve_css_vars(val, props, 0).unwrap_or_else(|| val.clone());
+                out.$field = Some((*prio, resolved));
+            }
+        };
+    }
+    resolve_slot!(display);
+    resolve_slot!(color);
+    resolve_slot!(background);
+    resolve_slot!(font_size);
+    resolve_slot!(font_family);
+    resolve_slot!(font_weight);
+    resolve_slot!(font_style);
+    resolve_slot!(text_decoration);
+    resolve_slot!(text_align);
+    resolve_slot!(margin_top);
+    resolve_slot!(margin_right);
+    resolve_slot!(margin_bottom);
+    resolve_slot!(margin_left);
+    resolve_slot!(padding_top);
+    resolve_slot!(padding_right);
+    resolve_slot!(padding_bottom);
+    resolve_slot!(padding_left);
+    resolve_slot!(width);
+    resolve_slot!(height);
+    resolve_slot!(flex_direction);
+    resolve_slot!(flex_wrap);
+    resolve_slot!(justify_content);
+    resolve_slot!(align_items);
+    resolve_slot!(align_self);
+    resolve_slot!(flex_grow);
+    resolve_slot!(flex_shrink);
+    resolve_slot!(flex_basis);
+    resolve_slot!(flex);
+    resolve_slot!(gap);
+    resolve_slot!(row_gap);
+    resolve_slot!(column_gap);
+    resolve_slot!(visibility);
+    resolve_slot!(vertical_align);
+    resolve_slot!(border_collapse);
+    resolve_slot!(border_spacing);
+    resolve_slot!(table_layout);
+    resolve_slot!(float);
+    resolve_slot!(overflow);
+    resolve_slot!(overflow_x);
+    resolve_slot!(overflow_y);
+    resolve_slot!(clip);
+    resolve_slot!(clip_path);
+    resolve_slot!(border_width);
+    resolve_slot!(border);
+    resolve_slot!(grid_template_columns);
+    resolve_slot!(grid_column);
+    resolve_slot!(grid_column_start);
+    resolve_slot!(grid_column_end);
+    resolve_slot!(box_sizing);
+    resolve_slot!(position);
+    resolve_slot!(top);
+    resolve_slot!(right);
+    resolve_slot!(bottom);
+    resolve_slot!(left);
+    resolve_slot!(z_index);
+    resolve_slot!(opacity);
+    resolve_slot!(border_radius);
+    resolve_slot!(order);
+    resolve_slot!(text_transform);
+    resolve_slot!(letter_spacing);
+    resolve_slot!(line_height);
+    resolve_slot!(border_color);
+    resolve_slot!(border_top);
+    resolve_slot!(border_right);
+    resolve_slot!(border_bottom);
+    resolve_slot!(border_left);
+    resolve_slot!(border_top_width);
+    resolve_slot!(border_right_width);
+    resolve_slot!(border_bottom_width);
+    resolve_slot!(border_left_width);
+    resolve_slot!(max_width);
+    resolve_slot!(min_width);
+    resolve_slot!(white_space);
+    out
+}
+
+fn resolve_css_vars(input: &str, props: &HashMap<String, String>, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    let mut out = String::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 4 <= bytes.len() && input[i..].to_ascii_lowercase().starts_with("var(") {
+            let start = i + 4;
+            let mut depth_p = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth_p > 0 {
+                match bytes[j] {
+                    b'(' => depth_p += 1,
+                    b')' => depth_p -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth_p != 0 {
+                return None;
+            }
+            let inner = input[start..j - 1].trim();
+            let (name, fallback) = split_var_args(inner);
+            let replacement = if let Some(val) = props.get(name) {
+                resolve_css_vars(val, props, depth + 1)
+            } else {
+                None
+            };
+            if let Some(val) = replacement {
+                out.push_str(&val);
+            } else if let Some(fb) = fallback {
+                let resolved_fb = resolve_css_vars(fb, props, depth + 1)?;
+                out.push_str(&resolved_fb);
+            } else {
+                return None;
+            }
+            i = j;
+        } else {
+            out.push(input[i..].chars().next()?);
+            i += input[i..].chars().next()?.len_utf8();
+        }
+    }
+    Some(out)
+}
+
+fn split_var_args(inner: &str) -> (&str, Option<&str>) {
+    let mut depth = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return (inner[..i].trim(), Some(inner[i + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    (inner.trim(), None)
 }
 
 fn apply_specified_size(
@@ -2311,19 +3021,6 @@ fn parse_border_width_token(val: &str, elem_fs: f32) -> Option<f32> {
         "thick" => Some(5.0),
         other => parse_length(other, elem_fs, 16.0, 800.0).map(|px| px.max(0.0)),
     }
-}
-
-fn parse_border_shorthand_width(val: &str, elem_fs: f32) -> Option<f32> {
-    let lower = val.trim().to_ascii_lowercase();
-    if lower == "none" || lower == "hidden" {
-        return Some(0.0);
-    }
-    for token in lower.split_ascii_whitespace() {
-        if let Some(px) = parse_border_width_token(token, elem_fs) {
-            return Some(px);
-        }
-    }
-    None
 }
 
 fn attr_get<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -3199,5 +3896,116 @@ mod tests {
         assert_eq!(hero.order, 1, "<style> #id should beat earlier external #id");
         assert_eq!(hero.display, Display::Grid);
         assert_eq!(hero.grid_template_columns.len(), 2);
+    }
+
+    #[test]
+    fn custom_properties_inherit_and_resolve_var_fallbacks() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                :root { --bg: #f9f9f9; --fg: #3d3d3d; --accent: #08d6d6; }
+                body { background: var(--bg); color: var(--fg); }
+                .card { background-color: var(--missing, #ffffff); border-bottom: 1px solid var(--line, #ebebeb); }
+                .badge { background: var(--accent); color: var(--none, white); padding: 2px 5px; border-radius: 2px; display: inline-block; }
+                [data-theme="dark"] { --bg: #1f1f1f; --fg: #c2c2c2; }
+            </style></head>
+            <body>
+              <div class="card"><span class="badge">720p</span></div>
+            </body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        let body = doc.body().unwrap();
+        let body_s = doc.get(body).unwrap().computed().unwrap();
+        assert_eq!(body_s.background, Some(Color::rgb(249, 249, 249)));
+        assert_eq!(body_s.color, Color::rgb(61, 61, 61));
+        let card = doc.get(doc.query_selector(".card").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(card.background, Some(Color::WHITE));
+        assert_eq!(card.border_bottom_width, 1.0);
+        assert_eq!(card.border_color, Color::rgb(235, 235, 235));
+        let badge = doc.get(doc.query_selector(".badge").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(badge.background, Some(Color::rgb(8, 214, 214)));
+        assert_eq!(badge.display, Display::InlineBlock);
+
+        doc.document_element().and_then(|html| {
+            doc.set_attr(html, "data-theme", "dark");
+            Some(())
+        });
+        apply_styles(&mut doc, &[]);
+        let body_s = doc.get(doc.body().unwrap()).unwrap().computed().unwrap();
+        assert_eq!(body_s.background, Some(Color::rgb(31, 31, 31)));
+        assert_eq!(body_s.color, Color::rgb(194, 194, 194));
+    }
+
+    #[test]
+    fn selectors_not_is_where_nth_and_root_match() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                :root { --ok: 1; }
+                svg:not(:root) { display: none; }
+                .item:nth-child(odd) { color: red; }
+                .row > :is(span, em) { font-weight: 700; }
+                :where(.muted) { color: #888; }
+                a:visited { text-decoration: none; }
+                li:last-child { color: blue; }
+            </style></head>
+            <body>
+              <svg id="icon"></svg>
+              <section>
+                <div class="item" id="a">A</div>
+                <div class="item" id="b">B</div>
+              </section>
+              <p class="row"><span id="s">S</span></p>
+              <p class="muted" id="m">M</p>
+              <a id="lnk" href="/x">Link</a>
+              <ul><li>one</li><li id="last">two</li></ul>
+            </body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        assert_eq!(
+            doc.get(doc.query_selector("#icon").unwrap()).unwrap().computed().unwrap().display,
+            Display::None
+        );
+        assert_eq!(
+            doc.get(doc.query_selector("#a").unwrap()).unwrap().computed().unwrap().color,
+            Color::rgb(255, 0, 0)
+        );
+        assert_ne!(
+            doc.get(doc.query_selector("#b").unwrap()).unwrap().computed().unwrap().color,
+            Color::rgb(255, 0, 0)
+        );
+        assert!(doc.get(doc.query_selector("#s").unwrap()).unwrap().computed().unwrap().bold);
+        assert_eq!(
+            doc.get(doc.query_selector("#m").unwrap()).unwrap().computed().unwrap().color,
+            Color::rgb(136, 136, 136)
+        );
+        assert!(!doc.get(doc.query_selector("#lnk").unwrap()).unwrap().computed().unwrap().underline);
+        assert_eq!(
+            doc.get(doc.query_selector("#last").unwrap()).unwrap().computed().unwrap().color,
+            Color::rgb(0, 0, 255)
+        );
+        // :root custom properties must apply on the document element, not every node.
+        let html = doc.document_element().unwrap();
+        assert_eq!(
+            doc.get(html).unwrap().computed().unwrap().custom_properties.get("--ok").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn text_transform_and_margin_auto_and_max_width_cascade() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                h1 { text-transform: uppercase; letter-spacing: 2px; line-height: 1.3; }
+                .wrap { max-width: 960px; margin-left: auto; margin-right: auto; }
+            </style></head>
+            <body><h1 id="t">SubsPlease</h1><div class="wrap" id="w">x</div></body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        let h = doc.get(doc.query_selector("#t").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(h.text_transform, TextTransform::Uppercase);
+        assert_eq!(h.letter_spacing, 2.0);
+        assert!(h.line_height.unwrap() > 20.0);
+        let w = doc.get(doc.query_selector("#w").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(w.max_width, Some(960.0));
+        assert!(w.margin_left_auto && w.margin_right_auto);
     }
 }

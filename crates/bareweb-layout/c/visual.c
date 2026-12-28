@@ -25,6 +25,12 @@ static int g_ready = 0;
 static FT_Face g_faces[6]; /* 3 families x {regular,bold} */
 static unsigned g_face_px[6];
 
+#define FALLBACK_FACE_CAP 16
+static FT_Face g_fallback_faces[FALLBACK_FACE_CAP];
+static char g_fallback_paths[FALLBACK_FACE_CAP][512];
+static unsigned g_fallback_px[FALLBACK_FACE_CAP];
+static int g_fallback_count = 0;
+
 #define GLYPH_CACHE_CAP 2048
 
 typedef struct {
@@ -37,6 +43,7 @@ typedef struct {
     int top;
     int advance;
     int pitch;
+    int color; /* 1 when cov holds RGBA pixels */
     unsigned char *cov;
 } CachedGlyph;
 
@@ -188,12 +195,138 @@ static CachedGlyph *lookup_glyph(int slot, unsigned px, uint32_t cp) {
     return NULL;
 }
 
+static int face_has_glyph(FT_Face face, uint32_t cp) {
+    return face && FT_Get_Char_Index(face, cp) != 0;
+}
+
+static int set_face_size(FT_Face face, unsigned px) {
+    if (!face) return 0;
+    if (FT_IS_SCALABLE(face)) {
+        return FT_Set_Pixel_Sizes(face, 0, px) == 0;
+    }
+    if (face->num_fixed_sizes <= 0) return 0;
+    int best = 0;
+    int best_diff = 1 << 30;
+    for (int i = 0; i < face->num_fixed_sizes; i++) {
+        int h = face->available_sizes[i].height;
+        int diff = h > (int)px ? h - (int)px : (int)px - h;
+        if (diff < best_diff) {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    return FT_Select_Size(face, best) == 0;
+}
+
+static FT_Face fallback_face_for(uint32_t cp, unsigned px) {
+    if (!FcInit()) return NULL;
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return NULL;
+    FcCharSet *cs = FcCharSetCreate();
+    if (!cs) {
+        FcPatternDestroy(pat);
+        return NULL;
+    }
+    FcCharSetAddChar(cs, (FcChar32)cp);
+    FcPatternAddCharSet(pat, FC_CHARSET, cs);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult result = FcResultNoMatch;
+    FcPattern *match = FcFontMatch(NULL, pat, &result);
+    FcCharSetDestroy(cs);
+    FcPatternDestroy(pat);
+    if (!match) {
+        /* Color emoji fonts are often bitmap-only; retry without the scalable constraint. */
+        pat = FcPatternCreate();
+        if (!pat) return NULL;
+        cs = FcCharSetCreate();
+        if (!cs) {
+            FcPatternDestroy(pat);
+            return NULL;
+        }
+        FcCharSetAddChar(cs, (FcChar32)cp);
+        FcPatternAddCharSet(pat, FC_CHARSET, cs);
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        match = FcFontMatch(NULL, pat, &result);
+        FcCharSetDestroy(cs);
+        FcPatternDestroy(pat);
+        if (!match) return NULL;
+    }
+
+    FcChar8 *file = NULL;
+    if (FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch || !file) {
+        FcPatternDestroy(match);
+        return NULL;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < g_fallback_count; i++) {
+        if (strcmp(g_fallback_paths[i], (const char *)file) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        if (g_fallback_count >= FALLBACK_FACE_CAP) {
+            FcPatternDestroy(match);
+            return NULL;
+        }
+        FT_Face face = NULL;
+        if (FT_New_Face(g_ft, (const char *)file, 0, &face) || !face) {
+            FcPatternDestroy(match);
+            return NULL;
+        }
+        slot = g_fallback_count++;
+        g_fallback_faces[slot] = face;
+        strncpy(g_fallback_paths[slot], (const char *)file, sizeof(g_fallback_paths[slot]) - 1);
+        g_fallback_paths[slot][sizeof(g_fallback_paths[slot]) - 1] = '\0';
+        g_fallback_px[slot] = 0;
+    }
+    FcPatternDestroy(match);
+    FT_Face face = g_fallback_faces[slot];
+    if (g_fallback_px[slot] != px) {
+        if (!set_face_size(face, px)) return NULL;
+        g_fallback_px[slot] = px;
+    }
+    return face_has_glyph(face, cp) ? face : NULL;
+}
+
+static unsigned char *scale_buffer(const unsigned char *src, int sw, int sh, int spitch,
+                                  int dw, int dh, int dpitch, int bpp) {
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
+    unsigned char *dst = (unsigned char *)calloc((size_t)dpitch * (size_t)dh, 1);
+    if (!dst) return NULL;
+    for (int y = 0; y < dh; y++) {
+        int sy = y * sh / dh;
+        for (int x = 0; x < dw; x++) {
+            int sx = x * sw / dw;
+            memcpy(dst + (size_t)y * (size_t)dpitch + (size_t)x * (size_t)bpp,
+                   src + (size_t)sy * (size_t)spitch + (size_t)sx * (size_t)bpp,
+                   (size_t)bpp);
+        }
+    }
+    return dst;
+}
+
 static CachedGlyph *cache_glyph(FT_Face face, int slot, unsigned px, uint32_t cp) {
     CachedGlyph *hit = lookup_glyph(slot, px, cp);
     if (hit) return hit;
 
-    if (FT_Load_Char(face, cp, FT_LOAD_RENDER)) {
-        if (cp != (uint32_t)'?' && FT_Load_Char(face, '?', FT_LOAD_RENDER)) {
+    FT_Face use = face;
+    int use_slot = slot;
+    if (!face_has_glyph(face, cp)) {
+        FT_Face fb = fallback_face_for(cp, px);
+        if (fb) {
+            use = fb;
+            use_slot = 1000 + slot; /* distinct cache key from primary faces */
+        }
+    }
+
+    FT_Int32 flags = FT_LOAD_RENDER | FT_LOAD_COLOR;
+    if (FT_Load_Char(use, cp, flags)) {
+        if (cp != (uint32_t)'?' && FT_Load_Char(use, '?', FT_LOAD_RENDER)) {
             return NULL;
         }
         if (cp == (uint32_t)'?') return NULL;
@@ -206,7 +339,7 @@ static CachedGlyph *cache_glyph(FT_Face face, int slot, unsigned px, uint32_t cp
         g_glyph_count = GLYPH_CACHE_CAP - 1;
     }
 
-    FT_GlyphSlot gs = face->glyph;
+    FT_GlyphSlot gs = use->glyph;
     CachedGlyph *g = &g_glyphs[g_glyph_count++];
     memset(g, 0, sizeof(*g));
     g->slot = slot;
@@ -217,12 +350,56 @@ static CachedGlyph *cache_glyph(FT_Face face, int slot, unsigned px, uint32_t cp
     g->left = gs->bitmap_left;
     g->top = gs->bitmap_top;
     g->advance = (int)(gs->advance.x >> 6);
-    g->pitch = gs->bitmap.pitch < 0 ? -gs->bitmap.pitch : gs->bitmap.pitch;
-    if (gs->bitmap.buffer && g->width > 0 && g->rows > 0 && g->pitch > 0) {
-        size_t nbytes = (size_t)g->pitch * (size_t)g->rows;
-        g->cov = (unsigned char *)malloc(nbytes);
-        if (g->cov) memcpy(g->cov, gs->bitmap.buffer, nbytes);
+    if (g->advance <= 0) g->advance = g->width;
+    g->color = gs->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA;
+    int bpp = g->color ? 4 : 1;
+    int src_pitch = gs->bitmap.pitch < 0 ? -gs->bitmap.pitch : gs->bitmap.pitch;
+    if (src_pitch <= 0) src_pitch = g->width * bpp;
+
+    int scale_needed = (g->rows > (int)px + 2) || (g->width > (int)px * 2);
+    if (scale_needed && g->width > 0 && g->rows > 0) {
+        int dw = (int)((float)g->width * (float)px / (float)g->rows + 0.5f);
+        int dh = (int)px;
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        int dpitch = dw * bpp;
+        g->cov = scale_buffer(gs->bitmap.buffer, g->width, g->rows, src_pitch, dw, dh, dpitch, bpp);
+        g->left = (int)((float)g->left * (float)dh / (float)g->rows);
+        g->top = (int)((float)g->top * (float)dh / (float)g->rows);
+        g->advance = (int)((float)g->advance * (float)dh / (float)g->rows + 0.5f);
+        g->width = dw;
+        g->rows = dh;
+        g->pitch = dpitch;
+    } else {
+        g->pitch = g->color ? g->width * 4 : src_pitch;
+        if (gs->bitmap.buffer && g->width > 0 && g->rows > 0 && g->pitch > 0) {
+            size_t nbytes = (size_t)g->pitch * (size_t)g->rows;
+            g->cov = (unsigned char *)malloc(nbytes);
+            if (g->cov) {
+                if (g->color) {
+                    for (int y = 0; y < g->rows; y++) {
+                        const unsigned char *src = gs->bitmap.buffer + (size_t)y * (size_t)src_pitch;
+                        unsigned char *dst = g->cov + (size_t)y * (size_t)g->pitch;
+                        for (int x = 0; x < g->width; x++) {
+                            dst[x * 4 + 0] = src[x * 4 + 2];
+                            dst[x * 4 + 1] = src[x * 4 + 1];
+                            dst[x * 4 + 2] = src[x * 4 + 0];
+                            dst[x * 4 + 3] = src[x * 4 + 3];
+                        }
+                    }
+                } else if (src_pitch == g->pitch) {
+                    memcpy(g->cov, gs->bitmap.buffer, nbytes);
+                } else {
+                    for (int y = 0; y < g->rows; y++) {
+                        memcpy(g->cov + (size_t)y * (size_t)g->pitch,
+                               gs->bitmap.buffer + (size_t)y * (size_t)src_pitch,
+                               (size_t)g->width);
+                    }
+                }
+            }
+        }
     }
+    (void)use_slot;
     return g;
 }
 
@@ -253,9 +430,12 @@ int bw_text_metrics(const char *utf8, float size_px, int bold, int family,
 
 typedef void (*bw_glyph_cb)(int x, int y, int w, int h, int pitch,
                             const unsigned char *coverage, void *user);
+typedef void (*bw_color_cb)(int x, int y, int w, int h, int pitch,
+                            const unsigned char *rgba, void *user);
 
 int bw_draw_text(const char *utf8, float size_px, int bold, int family,
-                 int origin_x, int origin_y, bw_glyph_cb cb, void *user) {
+                 int origin_x, int origin_y, bw_glyph_cb cb, bw_color_cb color_cb,
+                 void *user) {
     int slot = 0;
     FT_Face face = sized_face(family, bold, size_px, &slot);
     if (!face || !utf8 || !cb) return 0;
@@ -271,7 +451,11 @@ int bw_draw_text(const char *utf8, float size_px, int bold, int family,
         int gx = pen_x + g->left;
         int gy = origin_y + ascent - g->top;
         if (g->cov && g->width > 0 && g->rows > 0) {
-            cb(gx, gy, g->width, g->rows, g->pitch, g->cov, user);
+            if (g->color && color_cb) {
+                color_cb(gx, gy, g->width, g->rows, g->pitch, g->cov, user);
+            } else {
+                cb(gx, gy, g->width, g->rows, g->pitch, g->cov, user);
+            }
         }
         pen_x += g->advance;
     }

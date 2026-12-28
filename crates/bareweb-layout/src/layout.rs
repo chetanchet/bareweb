@@ -4,7 +4,7 @@
 
 use bareweb_dom::{
     AlignItems, AlignSelf, BoxSizing, Color, ComputedStyle, Display, Document, FlexBasis, Float,
-    FontFamily, NodeId, NodeKind, Position, TextAlign,
+    FontFamily, NodeId, NodeKind, Position, TextAlign, TextTransform,
 };
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::framebuffer::Framebuffer;
@@ -181,6 +181,10 @@ pub(crate) struct TextStyle {
     active_link: Option<NodeId>,
     font_size: f32,
     family: FontFamily,
+    text_transform: TextTransform,
+    letter_spacing: f32,
+    line_height: Option<f32>,
+    nowrap: bool,
 }
 
 impl Default for TextStyle {
@@ -195,6 +199,10 @@ impl Default for TextStyle {
             active_link: None,
             font_size: 16.0,
             family: FontFamily::SansSerif,
+            text_transform: TextTransform::None,
+            letter_spacing: 0.0,
+            line_height: None,
+            nowrap: false,
         }
     }
 }
@@ -441,6 +449,15 @@ impl<'a> Layouter<'a> {
 
                     match computed.display {
                         Display::None => continue,
+                        Display::Inline if inline_box_needs_atomic(computed) => {
+                            self.place_inline_block(
+                                child_id,
+                                tag_l,
+                                computed,
+                                &mut inline_ctx,
+                                &child_style,
+                            );
+                        }
                         Display::Inline => {
                             // Inline container (e.g., <a>, <span>, <strong>, <em>, <code>)
                             let hit = if tag_l == "a" {
@@ -665,7 +682,9 @@ impl<'a> Layouter<'a> {
 
                     let nested_style = derive_text_style(tag_l, computed, style, cid);
                     let nested_hit = if tag_l == "a" { Some(cid) } else { hit_node };
-                    if computed.display == Display::InlineBlock {
+                    if computed.display == Display::InlineBlock
+                        || (computed.display == Display::Inline && inline_box_needs_atomic(computed))
+                    {
                         self.place_inline_block(
                             cid,
                             tag_l,
@@ -822,6 +841,21 @@ impl<'a> Layouter<'a> {
             Some(w) => w.min(max_box_w).max(GLYPH_WIDTH as i32),
             None => max_box_w,
         };
+        if let Some(max_w) = resolve_max_width(computed, max_box_w) {
+            box_w = box_w.min(max_w).max(GLYPH_WIDTH as i32);
+        }
+        if let Some(min_w) = resolve_min_width(computed, max_box_w) {
+            box_w = box_w.max(min_w);
+        }
+        if computed.margin_left_auto || computed.margin_right_auto {
+            let free = (parent_w - box_w - mr).max(0);
+            if computed.margin_left_auto && computed.margin_right_auto {
+                ml = free / 2;
+            } else if computed.margin_left_auto {
+                ml = free;
+            }
+            box_x = parent_x + ml;
+        }
         let box_top = *cursor_y;
         let cmd_start = self.commands.len();
         let hit_start = self.hits.len();
@@ -904,7 +938,7 @@ impl<'a> Layouter<'a> {
                 set_fill_geom(&mut self.commands[idx], Some(box_x), None, Some(box_w), None);
             }
         } else if self.shrink_to_fit && explicit_w.is_none() {
-            let used = self.used_right_from(cmd_start, hit_start, box_x, box_top);
+            let used = self.used_right_from_skip(cmd_start, hit_start, box_x, box_top, bg_cmd_idx);
             let fitted = (used - box_x + pr).max(pl + pr + GLYPH_WIDTH as i32);
             box_w = fitted.min(max_box_w).max(GLYPH_WIDTH as i32);
             if let Some(idx) = bg_cmd_idx {
@@ -934,8 +968,17 @@ impl<'a> Layouter<'a> {
                 w: box_w,
                 h: box_h.max(0),
                 radius,
-                color: DEFAULT_BORDER_COLOR,
+                color: computed.border_color,
             });
+        } else {
+            paint_side_borders(
+                &mut self.commands,
+                box_x,
+                box_top,
+                box_w,
+                box_h.max(0),
+                computed,
+            );
         }
 
         let cmd_end_before_shift = self.commands.len();
@@ -1010,8 +1053,22 @@ impl<'a> Layouter<'a> {
         origin_x: i32,
         origin_y: i32,
     ) -> i32 {
+        self.used_right_from_skip(cmd_start, hit_start, origin_x, origin_y, None)
+    }
+
+    fn used_right_from_skip(
+        &self,
+        cmd_start: usize,
+        hit_start: usize,
+        origin_x: i32,
+        origin_y: i32,
+        skip_cmd: Option<usize>,
+    ) -> i32 {
         let mut right = origin_x;
-        for cmd in &self.commands[cmd_start..] {
+        for (idx, cmd) in self.commands.iter().enumerate().skip(cmd_start) {
+            if skip_cmd == Some(idx) {
+                continue;
+            }
             match cmd {
                 RenderCommand::FillRect { x, y, w, .. }
                 | RenderCommand::StrokeRect { x, y, w, .. }
@@ -1128,7 +1185,12 @@ impl<'a> Layouter<'a> {
                     (placeholder.to_string(), DEFAULT_MUTED_COLOR)
                 };
 
-                let w = avail_w.min(280).max(80);
+                let specified = self
+                    .doc
+                    .get(node_id)
+                    .and_then(|n| n.computed())
+                    .and_then(|c| resolve_used_width(c, avail_w));
+                let w = specified.unwrap_or(avail_w).min(avail_w).max(40);
                 let h = GLYPH_HEIGHT as i32 + 8;
                 self.commands.push(RenderCommand::FillRect {
                     x,
@@ -1166,6 +1228,7 @@ impl<'a> Layouter<'a> {
                     h,
                     node_id,
                 });
+                self.record_box(node_id, x, *cursor_y, w, h);
                 *cursor_y += h + 4;
             }
         }
@@ -1242,38 +1305,61 @@ impl<'a> Layouter<'a> {
         avail_w: i32,
         cursor_y: &mut i32,
     ) {
-        let pad_x = 12;
-        let pad_y = 5;
-        let text_w = (label.chars().count() as i32) * (GLYPH_WIDTH as i32);
-        let w = (text_w + pad_x * 2).min(avail_w).max(40);
-        let h = GLYPH_HEIGHT as i32 + pad_y * 2;
+        let computed = self
+            .doc
+            .get(node_id)
+            .and_then(|n| n.computed())
+            .cloned()
+            .unwrap_or_default();
+        let pad_x = px_i32(computed.padding_left).max(px_i32(computed.padding_right)).max(12);
+        let pad_y = px_i32(computed.padding_top).max(px_i32(computed.padding_bottom)).max(5);
+        let style_color = if computed.color.a > 0 {
+            computed.color
+        } else {
+            DEFAULT_TEXT_COLOR
+        };
+        let spec = FontSpec {
+            font_size: computed.font_size.max(12.0),
+            family: computed.font_family,
+            bold: computed.bold,
+            scale: 1,
+        };
+        let painted = computed.text_transform.apply(label);
+        let text_w = metrics::text_width(&painted, spec);
+        let specified = resolve_used_width(&computed, avail_w);
+        let w = specified
+            .unwrap_or(text_w + pad_x * 2)
+            .min(avail_w)
+            .max(40);
+        let h = metrics::line_height(spec) + pad_y * 2;
+        let bg = computed.background.unwrap_or(DEFAULT_BUTTON_BG);
 
         self.commands.push(RenderCommand::FillRect {
             x,
             y: *cursor_y,
             w,
             h,
-            color: DEFAULT_BUTTON_BG,
+            color: bg,
         });
-        self.commands.push(RenderCommand::StrokeRect {
-            x,
-            y: *cursor_y,
-            w,
-            h,
-            color: DEFAULT_BORDER_COLOR,
-        });
-        let max_chars = ((w - pad_x * 2) / GLYPH_WIDTH as i32).max(0) as usize;
-        let clipped: String = label.chars().take(max_chars).collect();
+        if computed.border_width > 0.0 {
+            self.commands.push(RenderCommand::StrokeRect {
+                x,
+                y: *cursor_y,
+                w,
+                h,
+                color: computed.border_color,
+            });
+        }
         self.commands.push(RenderCommand::DrawText {
             x: x + pad_x,
             y: *cursor_y + pad_y,
-            text: clipped,
-            color: DEFAULT_TEXT_COLOR,
+            text: painted,
+            color: style_color,
             scale: 1,
-            bold: true,
+            bold: computed.bold,
             underline: false,
-            font_size: 16.0,
-            family: FontFamily::SansSerif,
+            font_size: spec.font_size,
+            family: spec.family,
         });
         self.hits.push(HitRegion {
             x,
@@ -1282,6 +1368,7 @@ impl<'a> Layouter<'a> {
             h,
             node_id,
         });
+        self.record_box(node_id, x, *cursor_y, w, h);
         *cursor_y += h + 4;
     }
 
@@ -1786,7 +1873,9 @@ impl<'a> Layouter<'a> {
         let mut line_main = 0;
         for (i, m) in measured.iter().enumerate() {
             let extra = if current.is_empty() { 0 } else { main_gap };
-            if wrap && !current.is_empty() && line_main + extra + m.base_main > main_limit {
+            // Percentage flex bases are rounded independently; tolerate 1px overflow so
+            // 62.5% + 37.5% stays on one line instead of wrapping from rounding.
+            if wrap && !current.is_empty() && line_main + extra + m.base_main > main_limit + 1 {
                 lines.push(std::mem::take(&mut current));
                 line_main = 0;
             }
@@ -1952,6 +2041,7 @@ impl<'a> Layouter<'a> {
                     basis: FlexBasis::Auto,
                     align_self: AlignSelf::Auto,
                     width: None,
+                    width_pct: None,
                     height: None,
                     order: 0,
                     source_index: 0,
@@ -1984,6 +2074,7 @@ impl<'a> Layouter<'a> {
                         basis: computed.flex_basis,
                         align_self: computed.align_self,
                         width: computed.width,
+                        width_pct: computed.width_pct,
                         height: computed.height,
                         order: computed.order,
                         source_index: 0,
@@ -2016,9 +2107,13 @@ impl<'a> Layouter<'a> {
             }
             FlexBasis::Auto => {
                 if row {
-                    item.width
-                        .map(|w| w.round() as i32)
-                        .unwrap_or(content_main)
+                    if let Some(pct) = item.width_pct {
+                        ((content_w.max(0) as f32) * pct / 100.0).round() as i32
+                    } else {
+                        item.width
+                            .map(|w| w.round() as i32)
+                            .unwrap_or(content_main)
+                    }
                 } else {
                     item.height
                         .map(|h| h.round() as i32)
@@ -2038,7 +2133,7 @@ impl<'a> Layouter<'a> {
         x: i32,
         y: i32,
         main_or_width: i32,
-        _cross: i32,
+        cross: i32,
         row: bool,
         definite_main: Option<i32>,
     ) -> (i32, i32, usize, usize, usize) {
@@ -2053,10 +2148,10 @@ impl<'a> Layouter<'a> {
         };
 
         if let Some(text) = &item.text {
-            let spec = item.style.font_spec();
-            let w = metrics::text_width(text, spec).max(1);
-            let h = metrics::line_height(spec).max(1);
-            self.emit_text(x, y, text.clone(), item.style.color, &item.style);
+            let painted = item.style.text_transform.apply(text);
+            let w = styled_text_width(&painted, &item.style).max(1);
+            let h = styled_line_height(&item.style);
+            self.emit_text(x, y, painted, item.style.color, &item.style);
             return (w, h, cmd_start, hit_start, box_start);
         }
 
@@ -2073,11 +2168,15 @@ impl<'a> Layouter<'a> {
                     .unwrap_or("text")
                     .to_ascii_lowercase();
                 if t != "hidden" {
-                    self.layout_input(nid, &t, x, avail, &mut cursor_y);
+                    let w = definite_main.unwrap_or(avail);
+                    self.layout_input(nid, &t, x, w, &mut cursor_y);
                 }
             }
             "textarea" => self.layout_textarea(nid, x, avail, &mut cursor_y),
-            "button" => self.layout_button(nid, x, avail, &mut cursor_y),
+            "button" => {
+                let w = definite_main.unwrap_or(avail);
+                self.layout_button(nid, x, w, &mut cursor_y);
+            }
             "select" => self.layout_select(nid, x, avail, &mut cursor_y),
             "hr" => {
                 self.commands.push(RenderCommand::DrawLine {
@@ -2092,12 +2191,24 @@ impl<'a> Layouter<'a> {
             _ => {
                 let prev = self.shrink_to_fit;
                 let mut computed = item.computed.clone();
+                // Percentage widths on flex items resolve against the flex container,
+                // not the item's already-assigned main size.
+                let pct_base = if row { cross } else { main_or_width };
+                if let Some(pct) = computed.width_pct {
+                    computed.width = Some(((pct_base.max(0) as f32) * pct / 100.0).max(0.0));
+                    computed.width_pct = None;
+                }
+                if let Some(pct) = computed.max_width_pct {
+                    computed.max_width = Some(((pct_base.max(0) as f32) * pct / 100.0).max(0.0));
+                    computed.max_width_pct = None;
+                }
                 if row {
                     if let Some(main) = definite_main {
                         computed.width = Some(main as f32);
+                        computed.width_pct = None;
                         self.shrink_to_fit = false;
                     } else {
-                        self.shrink_to_fit = item.width.is_none();
+                        self.shrink_to_fit = item.width.is_none() && item.width_pct.is_none();
                     }
                 } else if let Some(main) = definite_main {
                     computed.height = Some(main as f32);
@@ -2180,7 +2291,16 @@ impl<'a> Layouter<'a> {
             return;
         };
         match &node.kind {
-            NodeKind::Text(t) => out.push_str(t),
+            NodeKind::Text(t) => {
+                let transform = self
+                    .doc
+                    .parent(node_id)
+                    .and_then(|pid| self.doc.get(pid))
+                    .and_then(|n| n.computed())
+                    .map(|c| c.text_transform)
+                    .unwrap_or(TextTransform::None);
+                out.push_str(&transform.apply(t));
+            }
             NodeKind::Element { tag, .. } => {
                 if matches!(tag.as_str(), "script" | "style") {
                     return;
@@ -2240,15 +2360,17 @@ impl InlineCursor {
         hit_node: Option<NodeId>,
         layouter: &mut Layouter<'_>,
     ) {
+        let transformed = style.text_transform.apply(text);
+        let text = transformed.as_str();
         let spec = style.font_spec();
         let char_w = metrics::cell_width(spec).max(1);
-        let line_h = metrics::line_height(spec).max(1);
+        let line_h = styled_line_height(style);
 
-        if style.preformatted {
+        if style.preformatted || style.nowrap {
             for part in text.split('\n') {
                 if !part.is_empty() {
                     let clean = part.trim_end_matches('\r');
-                    let w = metrics::text_width(clean, spec);
+                    let w = styled_text_width(clean, style);
                     self.line_runs.push(InlineRun {
                         x_offset: self.cur_x,
                         width: w,
@@ -2300,7 +2422,7 @@ impl InlineCursor {
                     word.push(c);
                     chars.next();
                 }
-                let word_w = metrics::text_width(&word, spec);
+                let word_w = styled_text_width(&word, style);
 
                 // Wrap before this word if it overflows and the current line already has content.
                 if self.cur_x > 0 && self.cur_x + word_w > self.max_w {
@@ -2318,7 +2440,7 @@ impl InlineCursor {
                             .map(|(i, _)| i)
                             .unwrap_or(remaining.len());
                         let chunk = &remaining[..take_bytes];
-                        let cw = metrics::text_width(chunk, spec);
+                        let cw = styled_text_width(chunk, style);
                         self.line_runs.push(InlineRun {
                             x_offset: self.cur_x,
                             width: cw,
@@ -2335,6 +2457,23 @@ impl InlineCursor {
                             self.flush_line(layouter);
                         }
                     }
+                } else if style.letter_spacing.abs() > 0.01 {
+                    for ch in word.chars() {
+                        let glyph = ch.to_string();
+                        let cw = styled_text_width(&glyph, style)
+                            + style.letter_spacing.round() as i32;
+                        self.line_runs.push(InlineRun {
+                            x_offset: self.cur_x,
+                            width: cw.max(1),
+                            height: line_h,
+                            text: glyph,
+                            style: style.clone(),
+                            hit_node,
+                        });
+                        self.cur_x += cw.max(1);
+                    }
+                    self.line_height = self.line_height.max(line_h);
+                    self.ends_with_space = false;
                 } else {
                     self.line_runs.push(InlineRun {
                         x_offset: self.cur_x,
@@ -2444,6 +2583,7 @@ struct FlexItem {
     basis: FlexBasis,
     align_self: AlignSelf,
     width: Option<f32>,
+    width_pct: Option<f32>,
     height: Option<f32>,
     order: i32,
     source_index: usize,
@@ -2597,6 +2737,101 @@ fn apply_opacity_range(commands: &mut [RenderCommand], opacity: f32) {
     }
 }
 
+fn inline_box_needs_atomic(computed: &ComputedStyle) -> bool {
+    computed.background.is_some()
+        || computed.padding_top > 0.0
+        || computed.padding_right > 0.0
+        || computed.padding_bottom > 0.0
+        || computed.padding_left > 0.0
+        || computed.border_width > 0.0
+}
+
+fn resolve_min_width(computed: &ComputedStyle, containing: i32) -> Option<i32> {
+    if let Some(pct) = computed.min_width_pct {
+        let px = ((containing.max(0) as f32) * pct / 100.0).round() as i32;
+        return Some(px.max(0));
+    }
+    computed
+        .min_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.round() as i32)
+}
+
+fn resolve_max_width(computed: &ComputedStyle, containing: i32) -> Option<i32> {
+    if let Some(pct) = computed.max_width_pct {
+        let px = ((containing.max(0) as f32) * pct / 100.0).round() as i32;
+        return Some(px.max(0));
+    }
+    computed
+        .max_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.round() as i32)
+}
+
+fn paint_side_borders(
+    commands: &mut Vec<RenderCommand>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    computed: &ComputedStyle,
+) {
+    let color = computed.border_color;
+    let top = px_i32(computed.border_top_width);
+    let right = px_i32(computed.border_right_width);
+    let bottom = px_i32(computed.border_bottom_width);
+    let left = px_i32(computed.border_left_width);
+    if top == 0 && right == 0 && bottom == 0 && left == 0 {
+        return;
+    }
+    if top > 0 && top == right && right == bottom && bottom == left {
+        commands.push(RenderCommand::StrokeRect {
+            x,
+            y,
+            w,
+            h,
+            color,
+        });
+        return;
+    }
+    if top > 0 {
+        commands.push(RenderCommand::FillRect {
+            x,
+            y,
+            w,
+            h: top,
+            color,
+        });
+    }
+    if bottom > 0 {
+        commands.push(RenderCommand::FillRect {
+            x,
+            y: y + h - bottom,
+            w,
+            h: bottom,
+            color,
+        });
+    }
+    if left > 0 {
+        commands.push(RenderCommand::FillRect {
+            x,
+            y,
+            w: left,
+            h,
+            color,
+        });
+    }
+    if right > 0 {
+        commands.push(RenderCommand::FillRect {
+            x: x + w - right,
+            y,
+            w: right,
+            h,
+            color,
+        });
+    }
+}
+
 pub(crate) fn resolve_used_width(computed: &ComputedStyle, containing: i32) -> Option<i32> {
     if let Some(pct) = computed.width_pct {
         let px = ((containing.max(0) as f32) * pct / 100.0).round() as i32;
@@ -2642,11 +2877,9 @@ pub(crate) fn derive_text_style(
     let bold = computed.bold
         || inherited.bold
         || matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "b" | "strong" | "th");
-    let underline = computed.underline || inherited.underline || tag == "a" || tag == "u";
+    let underline = computed.underline || inherited.underline || tag == "u";
 
-    let color = if tag == "a" && computed.color == DEFAULT_TEXT_COLOR {
-        DEFAULT_LINK_COLOR
-    } else if computed.color.a > 0 {
+    let color = if computed.color.a > 0 {
         computed.color
     } else {
         inherited.color
@@ -2668,6 +2901,25 @@ pub(crate) fn derive_text_style(
         active_link,
         font_size: computed.font_size,
         family: computed.font_family,
+        text_transform: computed.text_transform,
+        letter_spacing: computed.letter_spacing,
+        line_height: computed.line_height,
+        nowrap: computed.white_space_nowrap,
+    }
+}
+
+fn styled_text_width(text: &str, style: &TextStyle) -> i32 {
+    let spec = style.font_spec();
+    let base = metrics::text_width(text, spec);
+    let gaps = text.chars().count().saturating_sub(1) as f32;
+    (base as f32 + style.letter_spacing * gaps).round() as i32
+}
+
+fn styled_line_height(style: &TextStyle) -> i32 {
+    if let Some(h) = style.line_height {
+        h.round().max(1.0) as i32
+    } else {
+        metrics::line_height(style.font_spec()).max(1)
     }
 }
 

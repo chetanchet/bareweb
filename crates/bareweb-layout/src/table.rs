@@ -104,7 +104,13 @@ impl<'a> Layouter<'a> {
             .unwrap_or(1)
             .max(1);
 
-        let specified_w = resolve_used_width(computed, content_w);
+        let specified_w = resolve_used_width(computed, content_w).or_else(|| {
+            if let Some(pct) = computed.min_width_pct {
+                Some(((content_w.max(0) as f32) * pct / 100.0).round() as i32)
+            } else {
+                computed.min_width.map(|w| w.round() as i32)
+            }
+        });
         let avail = content_w.max(GLYPH_WIDTH as i32);
 
         let measures = self.measure_cells(&placed, avail, spacing_h, node_id, style);
@@ -258,13 +264,36 @@ impl<'a> Layouter<'a> {
                     let _ = bg;
                 }
             }
-            if border > 0 || computed.border_width > 0.0 {
+            let cell_style = self
+                .doc
+                .get(cell.node_id)
+                .and_then(|n| n.computed())
+                .cloned()
+                .unwrap_or_default();
+            if cell_style.border_bottom_width > 0.0
+                && cell_style.border_top_width == 0.0
+                && cell_style.border_left_width == 0.0
+                && cell_style.border_right_width == 0.0
+            {
+                let bw = cell_style.border_bottom_width.round().max(1.0) as i32;
+                self.commands.push(RenderCommand::FillRect {
+                    x,
+                    y: y0 + h - bw,
+                    w,
+                    h: bw,
+                    color: cell_style.border_color,
+                });
+            } else if border > 0 || cell_style.border_width > 0.0 {
                 self.commands.push(RenderCommand::StrokeRect {
                     x,
                     y: y0,
                     w,
                     h,
-                    color: DEFAULT_TABLE_BORDER,
+                    color: if cell_style.border_width > 0.0 {
+                        cell_style.border_color
+                    } else {
+                        DEFAULT_TABLE_BORDER
+                    },
                 });
             }
             self.record_box(cell.node_id, x, y0, w, h.max(content_h));
@@ -434,7 +463,18 @@ impl<'a> Layouter<'a> {
             let measured_max = self.last_cell_used_width.max(GLYPH_WIDTH as i32).min(measure_avail);
             let min_guess = self.min_content_guess(cell.node_id, cellpadding);
             let mut max_w = measured_max;
-            let mut min_w = min_guess.min(max_w).max(GLYPH_WIDTH as i32);
+            let nowrap = self
+                .doc
+                .get(cell.node_id)
+                .and_then(|n| n.computed())
+                .map(|c| c.white_space_nowrap)
+                .unwrap_or(false);
+            let short = self.collect_plain_text(cell.node_id).trim().chars().count() <= 16;
+            let mut min_w = if nowrap || short {
+                max_w
+            } else {
+                min_guess.min(max_w).max(GLYPH_WIDTH as i32)
+            };
             if let Some(sw) = specified {
                 max_w = max_w.max(sw);
                 min_w = min_w.max(sw.min(avail));
@@ -452,13 +492,28 @@ impl<'a> Layouter<'a> {
 
     fn min_content_guess(&self, cell_id: NodeId, cellpadding: Option<i32>) -> i32 {
         let text = self.collect_plain_text(cell_id);
-        let longest = text
-            .split_whitespace()
-            .map(|w| w.chars().count() as i32)
-            .max()
-            .unwrap_or(1);
-        let pad = cellpadding.unwrap_or(1) * 2;
-        (longest * GLYPH_WIDTH as i32 + pad).max(GLYPH_WIDTH as i32)
+        let computed = self.doc.get(cell_id).and_then(|n| n.computed());
+        let spec = computed
+            .map(|c| crate::metrics::FontSpec {
+                font_size: c.font_size,
+                family: c.font_family,
+                bold: c.bold,
+                scale: 1,
+            })
+            .unwrap_or_else(|| crate::metrics::FontSpec::bitmap(1, false));
+        let nowrap = computed.map(|c| c.white_space_nowrap).unwrap_or(false);
+        let content = if nowrap {
+            crate::metrics::text_width(text.trim(), spec)
+        } else {
+            text.split_whitespace()
+                .map(|w| crate::metrics::text_width(w, spec))
+                .max()
+                .unwrap_or(GLYPH_WIDTH as i32)
+        };
+        let pad = computed
+            .map(|c| px_i32(c.padding_left) + px_i32(c.padding_right))
+            .unwrap_or_else(|| cellpadding.unwrap_or(1) * 2);
+        (content + pad).max(GLYPH_WIDTH as i32)
     }
 
     /// Layout a cell. When `measure` is true, paint is discarded and used width is stored.
@@ -738,10 +793,17 @@ fn apply_fixed_layout(
             continue;
         }
         if cell.colspan == 1 && cell.col < ncols {
-            let w = m.specified.unwrap_or(m.max_w).max(1);
-            col_min[cell.col] = w;
-            col_max[cell.col] = w;
-            seen[cell.col] = true;
+            // CSS fixed layout uses specified widths from the first row.
+            // Auto columns stay unset so leftover space is divided equally.
+            if let Some(sw) = m.specified {
+                let w = sw.max(1);
+                col_min[cell.col] = w;
+                col_max[cell.col] = w;
+                seen[cell.col] = true;
+            } else {
+                col_min[cell.col] = 1;
+                col_max[cell.col] = 1;
+            }
         }
     }
     let _ = seen;
@@ -768,7 +830,7 @@ fn assign_column_widths(col_min: &[i32], col_max: &[i32], avail: i32, fixed: boo
         } else {
             widths.copy_from_slice(col_max);
             let extra = avail - specified;
-            let unset: Vec<usize> = (0..n).filter(|&i| col_max[i] <= GLYPH_WIDTH as i32).collect();
+            let unset: Vec<usize> = (0..n).filter(|&i| col_max[i] <= 1).collect();
             if unset.is_empty() {
                 for i in 0..n {
                     widths[i] += extra / n as i32;
@@ -802,10 +864,19 @@ fn assign_column_widths(col_min: &[i32], col_max: &[i32], avail: i32, fixed: boo
             widths[i] = col_min[i] + ((flex as i64 * grow as i64) / range as i64) as i32;
         }
     } else {
-        // Shrink below min-content so the table stays inside the viewport.
-        for i in 0..n {
-            widths[i] = ((col_min[i] as i64 * avail as i64) / sum_min.max(1) as i64) as i32;
-            widths[i] = widths[i].max(1);
+        // Keep compact columns (dates, times, badges) at min-content and shrink
+        // wider columns first so short labels do not wrap or collide.
+        let mut remaining = avail;
+        let mut pending: Vec<usize> = (0..n).collect();
+        pending.sort_by_key(|&i| col_min[i]);
+        for (rank, &i) in pending.iter().enumerate() {
+            let left = (pending.len() - rank) as i32;
+            let share = (remaining / left.max(1)).max(1);
+            widths[i] = col_min[i].min(share).max(1);
+            remaining = (remaining - widths[i]).max(0);
+        }
+        if remaining > 0 {
+            widths[n - 1] += remaining;
         }
     }
 

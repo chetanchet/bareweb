@@ -36,6 +36,7 @@ extern "C" {
         origin_x: c_int,
         origin_y: c_int,
         cb: extern "C" fn(c_int, c_int, c_int, c_int, c_int, *const c_uchar, *mut c_void),
+        color_cb: extern "C" fn(c_int, c_int, c_int, c_int, c_int, *const c_uchar, *mut c_void),
         user: *mut c_void,
     ) -> c_int;
     fn bw_decode_png(
@@ -182,6 +183,39 @@ pub fn line_height(spec: FontSpec) -> Option<i32> {
     line_height_unlocked(spec)
 }
 
+extern "C" fn blit_color_glyph(
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    pitch: c_int,
+    rgba: *const c_uchar,
+    user: *mut c_void,
+) {
+    if rgba.is_null() || user.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let state = unsafe { &mut *(user as *mut GlyphBlit) };
+    let fb = unsafe { &mut *state.fb };
+    let pitch_u = pitch.unsigned_abs() as usize;
+    for row in 0..h {
+        for col in 0..w {
+            let idx = (row as usize).saturating_mul(pitch_u) + (col as usize).saturating_mul(4);
+            let px = unsafe { std::slice::from_raw_parts(rgba.add(idx), 4) };
+            fb.set_pixel(
+                x + col,
+                y + row,
+                Color {
+                    r: px[0],
+                    g: px[1],
+                    b: px[2],
+                    a: px[3],
+                },
+            );
+        }
+    }
+}
+
 extern "C" fn blit_glyph(
     x: c_int,
     y: c_int,
@@ -233,6 +267,7 @@ pub fn draw_text(
             x,
             y,
             blit_glyph,
+            blit_color_glyph,
             &mut state as *mut GlyphBlit as *mut c_void,
         )
     };

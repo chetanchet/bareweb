@@ -768,6 +768,27 @@
             const added = host.childNodes(nid);
             notifyChildListMutation(nid, added, removed, -1, -1);
         }
+        get text() { return this.textContent; }
+        set text(v) { this.textContent = v; }
+        getContext(kind) {
+            if (String(this.tagName || "").toLowerCase() !== "canvas") return null;
+            const canvas = this;
+            const ctx2d = {
+                canvas,
+                fillStyle: "#000",
+                font: "10px sans-serif",
+                textBaseline: "alphabetic",
+                fillText() {},
+                clearRect() {},
+                fillRect() {},
+                getImageData(x, y, w, h) {
+                    const width = Math.max(0, w | 0);
+                    const height = Math.max(0, h | 0);
+                    return { data: new Uint8ClampedArray(width * height * 4), width, height };
+                },
+            };
+            return String(kind || "").toLowerCase() === "2d" ? ctx2d : null;
+        }
         get innerText() { return host.getText(getNodeId(this)); }
         set innerText(v) { this.textContent = v; }
         get innerHTML() { return host.getInnerHtml(getNodeId(this)); }
@@ -1197,6 +1218,17 @@
         },
         createDocumentFragment() {
             return wrapNode(host.createDocumentFragment());
+        },
+        write(...parts) {
+            const html = parts.map((p) => String(p)).join("");
+            const body = documentObj.body;
+            if (!body || !html) return;
+            const tmp = documentObj.createElement("div");
+            tmp.innerHTML = html;
+            while (tmp.firstChild) body.appendChild(tmp.firstChild);
+        },
+        writeln(...parts) {
+            documentObj.write(parts.map((p) => String(p)).join("") + "\n");
         },
         createEvent(name) {
             return new Event(name || "");
