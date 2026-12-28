@@ -277,7 +277,7 @@ impl<'a> Layouter<'a> {
                 NodeKind::Text(text) => {
                     inline_ctx.push_text(text, inherited, inherited.active_link, self);
                 }
-                NodeKind::Document | NodeKind::ShadowRoot { .. } => {
+                NodeKind::Document | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
                     inline_ctx.flush_all(self, cursor_y);
                     self.layout_children(child_id, x, avail_w, cursor_y, inherited);
                     inline_ctx.reset(*cursor_y);
@@ -368,6 +368,15 @@ impl<'a> Layouter<'a> {
                                 &mut inline_ctx,
                                 &child_style,
                                 hit,
+                            );
+                        }
+                        Display::InlineBlock => {
+                            self.place_inline_block(
+                                child_id,
+                                tag_l,
+                                computed,
+                                &mut inline_ctx,
+                                &child_style,
                             );
                         }
                         _ => {
@@ -474,7 +483,7 @@ impl<'a> Layouter<'a> {
                 NodeKind::Text(text) => {
                     inline_ctx.push_text(text, style, hit_node, self);
                 }
-                NodeKind::Document | NodeKind::ShadowRoot { .. } => {
+                NodeKind::Document | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
                     self.collect_inline_element(cid, inline_ctx, style, hit_node);
                 }
                 NodeKind::Element { tag, computed, .. } => {
@@ -559,7 +568,15 @@ impl<'a> Layouter<'a> {
 
                     let nested_style = derive_text_style(tag_l, computed, style, cid);
                     let nested_hit = if tag_l == "a" { Some(cid) } else { hit_node };
-                    if computed.display.is_block_level() {
+                    if computed.display == Display::InlineBlock {
+                        self.place_inline_block(
+                            cid,
+                            tag_l,
+                            computed,
+                            inline_ctx,
+                            &nested_style,
+                        );
+                    } else if computed.display.is_block_level() {
                         let mut y = inline_ctx.cur_y;
                         inline_ctx.flush_all(self, &mut y);
                         self.layout_block(
@@ -580,6 +597,58 @@ impl<'a> Layouter<'a> {
         }
     }
 
+    fn place_inline_block(
+        &mut self,
+        node_id: NodeId,
+        tag: &str,
+        computed: &ComputedStyle,
+        inline_ctx: &mut InlineCursor,
+        style: &TextStyle,
+    ) {
+        let cmd_start = self.commands.len();
+        let hit_start = self.hits.len();
+        let box_start = self.boxes.len();
+        let mut y = 0;
+        let prev = self.shrink_to_fit;
+        self.shrink_to_fit = computed.width.is_none() && computed.width_pct.is_none();
+        self.layout_block(
+            node_id,
+            tag,
+            computed,
+            0,
+            inline_ctx.max_w,
+            &mut y,
+            style,
+        );
+        self.shrink_to_fit = prev;
+        let (w, h) = self
+            .boxes
+            .iter()
+            .rev()
+            .find(|b| b.node_id == node_id)
+            .map(|b| (b.width.max(1), b.height.max(1)))
+            .unwrap_or((GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32));
+        if inline_ctx.cur_x > 0 && inline_ctx.cur_x + w > inline_ctx.max_w {
+            inline_ctx.flush_line(self);
+        }
+        let dx = inline_ctx.start_x + inline_ctx.cur_x;
+        let dy = inline_ctx.cur_y;
+        self.translate_range(
+            cmd_start,
+            self.commands.len(),
+            hit_start,
+            self.hits.len(),
+            box_start,
+            self.boxes.len(),
+            dx,
+            dy,
+        );
+        inline_ctx.cur_x += w;
+        inline_ctx.line_height = inline_ctx.line_height.max(h);
+        inline_ctx.ends_with_space = false;
+        self.note_bottom(inline_ctx.cur_y + h);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn layout_block(
         &mut self,
@@ -591,6 +660,16 @@ impl<'a> Layouter<'a> {
         cursor_y: &mut i32,
         style: &TextStyle,
     ) {
+        let shrunk_style;
+        let style = if self.shrink_to_fit && style.align != TextAlign::Left {
+            let mut cloned = style.clone();
+            cloned.align = TextAlign::Left;
+            shrunk_style = cloned;
+            &shrunk_style
+        } else {
+            style
+        };
+
         let mut mt = px_i32(computed.margin_top);
         let mut mb = px_i32(computed.margin_bottom);
         let mut ml = px_i32(computed.margin_left);
@@ -621,7 +700,12 @@ impl<'a> Layouter<'a> {
         if matches!(tag, "ul" | "ol" | "blockquote") && ml == 0 {
             ml = 20;
         }
-        let is_list_item = computed.display == Display::ListItem || tag == "li";
+        let is_list_item = computed.display == Display::ListItem
+            || (tag == "li"
+                && !matches!(
+                    computed.display,
+                    Display::Inline | Display::InlineBlock | Display::InlineFlex
+                ));
         let bullet_indent = if is_list_item { 16 } else { 0 };
 
         *cursor_y += mt;
@@ -1437,7 +1521,7 @@ impl<'a> Layouter<'a> {
             match &node.kind {
                 NodeKind::Comment(_) => {}
                 NodeKind::Text(t) => pending_text.push_str(t),
-                NodeKind::Document | NodeKind::ShadowRoot { .. } => {}
+                NodeKind::Document | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {}
                 NodeKind::Element { tag, computed, .. } => {
                     if is_skipped_element(tag, computed) {
                         continue;
@@ -1475,6 +1559,9 @@ impl<'a> Layouter<'a> {
         let content_main = if row { laid.0 } else { laid.1 };
         let base = match item.basis {
             FlexBasis::Length(px) => px.round() as i32,
+            FlexBasis::Percent(pct) => {
+                ((content_w.max(0) as f32) * pct / 100.0).round() as i32
+            }
             FlexBasis::Auto => {
                 if row {
                     item.width
@@ -1648,7 +1735,7 @@ impl<'a> Layouter<'a> {
                     self.collect_plain_text_rec(cid, out);
                 }
             }
-            NodeKind::Document | NodeKind::ShadowRoot { .. } => {
+            NodeKind::Document | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
                 for &cid in self.doc.children(node_id) {
                     self.collect_plain_text_rec(cid, out);
                 }
@@ -1831,6 +1918,10 @@ impl InlineCursor {
             }
         }
         if self.line_runs.is_empty() {
+            if self.line_height > 0 {
+                self.cur_y += self.line_height;
+                layouter.note_bottom(self.cur_y);
+            }
             self.cur_x = 0;
             self.line_height = 0;
             self.ends_with_space = true;
@@ -1965,10 +2056,24 @@ pub(crate) fn is_skipped_element(tag: &str, computed: &ComputedStyle) -> bool {
     {
         return true;
     }
+    if is_visually_hidden(computed) {
+        return true;
+    }
     matches!(
         tag,
         "head" | "script" | "style" | "meta" | "link" | "title" | "base" | "param" | "source" | "track"
     )
+}
+
+pub(crate) fn is_visually_hidden(computed: &ComputedStyle) -> bool {
+    if computed.clip_hidden {
+        return true;
+    }
+    if !computed.overflow_hidden {
+        return false;
+    }
+    let tiny = |v: Option<f32>| v.map(|n| n <= 1.0).unwrap_or(false);
+    tiny(computed.width) && tiny(computed.height)
 }
 
 pub(crate) fn resolve_used_width(computed: &ComputedStyle, containing: i32) -> Option<i32> {

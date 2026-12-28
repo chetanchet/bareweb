@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use bareweb_dom::{
-    apply_styles, build_form_submission, build_snapshot, format_agent_snapshot, parse_html,
+    apply_styles_for_viewport, build_form_submission, build_snapshot, format_agent_snapshot, parse_html,
     resolve_url, set_input_value, Document, NodeId, NodeKind, PageSnapshot,
 };
 use bareweb_js::{JsConfig, JsError, JsRuntime, JsStats};
@@ -69,7 +69,7 @@ impl Default for SessionConfig {
             fetch_stylesheets: true,
             enable_js: false,
             js_memory_limit_mb: 16,
-            js_timeout_ms: 200,
+            js_timeout_ms: 2000,
         }
     }
 }
@@ -96,7 +96,7 @@ impl SessionConfig {
             fetch_stylesheets: true,
             enable_js: profile.default_enable_js(),
             js_memory_limit_mb: 16,
-            js_timeout_ms: 200,
+            js_timeout_ms: 2000,
         }
     }
 
@@ -982,7 +982,7 @@ impl BrowserSession {
 
     fn apply_parsed(&mut self, mut doc: Document, entry: &HistoryEntry) {
         let css_refs: Vec<&str> = entry.stylesheets.iter().map(|s| s.as_str()).collect();
-        apply_styles(&mut doc, &css_refs);
+        apply_styles_for_viewport(&mut doc, &css_refs, self.viewport.0 as f32);
 
         let base_url = doc
             .base_url()
@@ -992,7 +992,8 @@ impl BrowserSession {
         if let Some(js) = self.js.as_mut() {
             if js.reset().is_ok() {
                 js.execute_page_scripts(&mut doc, &mut self.client, &base_url);
-                apply_styles(&mut doc, &css_refs);
+                js.flush_timers(&mut doc, &mut self.client, &base_url, 100);
+                apply_styles_for_viewport(&mut doc, &css_refs, self.viewport.0 as f32);
             }
         }
 
@@ -1120,7 +1121,7 @@ impl BrowserSession {
             .unwrap_or_default();
         let css_refs: Vec<&str> = sheets.iter().map(|s| s.as_str()).collect();
         if let Some(doc) = self.doc.as_mut() {
-            apply_styles(doc, &css_refs);
+            apply_styles_for_viewport(doc, &css_refs, self.viewport.0 as f32);
             self.snapshot = Some(build_snapshot(doc, &base_url));
         }
         self.layout = None;

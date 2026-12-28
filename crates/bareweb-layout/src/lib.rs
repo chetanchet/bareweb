@@ -21,13 +21,17 @@ pub use layout::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bareweb_dom::{apply_styles, parse_html, Color};
+    use bareweb_dom::{parse_html, Color};
 
     use crate::framebuffer::{crc32, zlib_decompress};
 
     fn parse_and_style(html: &str) -> bareweb_dom::Document {
+        parse_and_style_viewport(html, 1024.0)
+    }
+
+    fn parse_and_style_viewport(html: &str, viewport_w: f32) -> bareweb_dom::Document {
         let mut doc = parse_html(html);
-        apply_styles(&mut doc, &[]);
+        bareweb_dom::apply_styles_for_viewport(&mut doc, &[], viewport_w);
         doc
     }
 
@@ -917,6 +921,132 @@ line2</pre>
             "main content should start beside the float rather than fully below it: side={:?} main={:?}",
             side,
             main
+        );
+    }
+
+    #[test]
+    fn visually_hidden_screen_reader_text_does_not_paint_vertical_skip_link() {
+        let html = r##"
+            <style>
+              .screen-reader-text {
+                clip: rect(1px, 1px, 1px, 1px);
+                clip-path: inset(50%);
+                height: 1px;
+                width: 1px;
+                overflow: hidden;
+                position: absolute;
+                word-wrap: normal !important;
+              }
+            </style>
+            <a class="skip-link screen-reader-text" href="#content" style="display:block">Skip to content</a>
+            <p id="visible">Visible home copy</p>
+        "##;
+        let doc = parse_and_style_viewport(html, 1280.0);
+        let layout = layout_document(&doc, 1280, 720);
+        let texts: Vec<&str> = text_commands(&layout).into_iter().map(|t| t.2).collect();
+        let joined = texts.join(" ");
+        assert!(
+            joined.contains("Visible"),
+            "visible copy should still paint, texts={:?}",
+            texts
+        );
+        assert!(
+            !joined.to_ascii_lowercase().contains("skip"),
+            "screen-reader skip link must not paint visible text, texts={:?}",
+            texts
+        );
+        let skip_ys: Vec<i32> = text_commands(&layout)
+            .into_iter()
+            .filter(|t| t.2.len() == 1 && "Skip to content".contains(t.2))
+            .map(|t| t.1)
+            .collect();
+        assert!(
+            skip_ys.len() < 4,
+            "skip link must not wrap one character per line, ys={:?}",
+            skip_ys
+        );
+    }
+
+    #[test]
+    fn wordpress_bootstrap_nav_and_two_column_layout_at_desktop() {
+        let html = r#"
+            <style>
+              .main-navigation { display:block; text-align:center; width:100%; }
+              .site-header-menu { display:none; }
+              .sf-menu, .sf-menu * { margin:0; padding:0; list-style:none; }
+              .sf-menu > li { display:inline-block; }
+              .sf-menu a { display:block; }
+              .row { display:flex; flex-wrap:wrap; }
+              .col-side, .col-main { flex: 0 0 100%; max-width: 100%; }
+              @media (min-width: 992px) {
+                .site-header-menu { display:block; }
+                .col-side { flex: 0 0 37.5%; max-width: 37.5%; }
+                .col-main { flex: 0 0 62.5%; max-width: 62.5%; }
+              }
+            </style>
+            <header>
+              <nav class="main-navigation">
+                <div class="site-header-menu">
+                  <ul id="menu" class="sf-menu">
+                    <li id="nav-schedule"><a href="/schedule">Schedule</a></li>
+                    <li id="nav-shows"><a href="/shows">Shows</a></li>
+                    <li id="nav-pack"><a href="/xdcc">Packlist</a></li>
+                    <li id="nav-rss"><a href="/rss">RSS</a></li>
+                  </ul>
+                </div>
+              </nav>
+            </header>
+            <div class="row">
+              <div id="sidebar" class="col-side"><h2>Airtime today</h2><p>PSYREN</p></div>
+              <div id="primary" class="col-main"><h2>New and hot</h2><p>Latest release</p></div>
+            </div>
+        "#;
+        let doc = parse_and_style_viewport(html, 1280.0);
+        let layout = layout_document(&doc, 1280, 720);
+        let schedule = box_by_id(&doc, &layout, "nav-schedule");
+        let shows = box_by_id(&doc, &layout, "nav-shows");
+        let pack = box_by_id(&doc, &layout, "nav-pack");
+        let rss = box_by_id(&doc, &layout, "nav-rss");
+        assert_eq!(
+            schedule.y, shows.y,
+            "nav items should share a top edge: schedule={:?} shows={:?}",
+            schedule, shows
+        );
+        assert_eq!(shows.y, pack.y, "nav items should stay on one bar");
+        assert_eq!(pack.y, rss.y, "nav items should stay on one bar");
+        assert!(shows.x > schedule.x, "nav should run left-to-right");
+        assert!(pack.x > shows.x);
+        assert!(rss.x > pack.x);
+        assert!(
+            schedule.width > 20 && shows.width > 20,
+            "inline-block nav items should shrink-to-fit, not collapse: schedule={} shows={}",
+            schedule.width,
+            shows.width
+        );
+
+        let sidebar = box_by_id(&doc, &layout, "sidebar");
+        let primary = box_by_id(&doc, &layout, "primary");
+        assert!(
+            (sidebar.y - primary.y).abs() <= 8,
+            "sidebar and main should sit on the same row: side={:?} main={:?}",
+            sidebar,
+            primary
+        );
+        assert!(
+            sidebar.x + sidebar.width <= primary.x + 8 || primary.x + primary.width <= sidebar.x + 8,
+            "columns should sit side-by-side: side={:?} main={:?}",
+            sidebar,
+            primary
+        );
+        assert!(
+            sidebar.width > 200 && primary.width > 300,
+            "desktop columns should keep substantial widths: side={} main={}",
+            sidebar.width,
+            primary.width
+        );
+        assert!(
+            sidebar.x + sidebar.width + primary.width <= 1280 + 16,
+            "two columns should fit the 1280px viewport"
         );
     }
 }
