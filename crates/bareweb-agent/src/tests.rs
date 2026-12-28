@@ -1076,3 +1076,44 @@ fn compat_js_populates_xhr_and_fetch_feed_tables() {
     assert!(stats.js_enabled);
     assert_eq!(stats.js_scripts_failed, 0, "feed scripts should run: {:?}", stats.js_last_error);
 }
+
+#[test]
+fn stateless_session_skips_history_and_shares_compiled_css_cache() {
+    let shared_dns = crate::SharedDnsCache::default();
+    let shared_css = BrowserSession::new_shared_stylesheet_cache();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind css cache test server");
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ct, body) = if req.starts_with("GET /style.css ") {
+                    ("text/css", "h1 { color: #123456; }")
+                } else {
+                    (
+                        "text/html",
+                        r#"<!doctype html><html><head><link rel="stylesheet" href="/style.css"></head><body><h1>Hi</h1></body></html>"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let mut cfg = SessionConfig::for_profile(RuntimeProfile::Privacy);
+    cfg.keep_history = false;
+    let mut s1 = BrowserSession::new(cfg);
+    s1.set_shared_caches(shared_dns.clone(), shared_css.clone());
+    s1.navigate(&format!("{base}/p1")).unwrap();
+    assert!(s1.history.is_empty(), "keep_history=false must not retain history");
+    assert_eq!(shared_css.lock().unwrap().len(), 1, "compiled stylesheet should be cached");
+    assert_eq!(shared_dns.lock().unwrap().len(), 1, "DNS should be cached");
+    handle.join().unwrap();
+}

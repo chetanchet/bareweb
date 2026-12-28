@@ -778,3 +778,38 @@ fn cross_origin_redirect_strips_auth_and_cookie_headers() {
     h_b.join().unwrap();
     assert_eq!(resp.text(), "CLEAN");
 }
+
+#[test]
+fn http11_keep_alive_pool_reuses_multiple_hosts() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind a");
+    let base_a = format!("http://127.0.0.1:{}", listener_a.local_addr().unwrap().port());
+    let h_a = thread::spawn(move || {
+        let (mut sock, _) = listener_a.accept().expect("accept a");
+        for i in 0..2 {
+            let _req = read_http_request(&mut sock);
+            let body = format!("a={i}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        }
+    });
+    let (base_b, h_b) = spawn_multi_mock_server(1, |_, _| {
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nb=0"
+            .to_vec()
+    });
+
+    let mut client = HttpClient::new(PrivacyPolicy::default());
+    assert_eq!(client.get(&format!("{base_a}/1")).unwrap().text(), "a=0");
+    assert_eq!(client.get(&format!("{base_b}/1")).unwrap().text(), "b=0");
+    assert_eq!(client.get(&format!("{base_a}/2")).unwrap().text(), "a=1");
+    h_a.join().unwrap();
+    h_b.join().unwrap();
+    assert_eq!(
+        client.connections_opened, 2,
+        "interleaved A->B->A requests should reuse A's pooled connection"
+    );
+}

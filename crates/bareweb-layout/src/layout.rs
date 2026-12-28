@@ -2067,7 +2067,7 @@ impl<'a> Layouter<'a> {
                     items.push(FlexItem {
                         node_id: Some(cid),
                         text: None,
-                        computed: computed.clone(),
+                        computed: (**computed).clone(),
                         style: child_style,
                         grow: computed.flex_grow,
                         shrink: computed.flex_shrink,

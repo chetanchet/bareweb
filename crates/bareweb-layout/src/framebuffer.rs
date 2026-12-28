@@ -579,9 +579,10 @@ impl Framebuffer {
             let src = y * row_bytes;
             let src_row = &self.pixels[src..src + row_bytes];
             let dst = &mut raw[dst_row + 1..dst_row + 1 + row_bytes];
-            for i in 0..row_bytes {
-                let left = if i >= 4 { src_row[i - 4] } else { 0 };
-                dst[i] = src_row[i].wrapping_sub(left);
+            let peel = row_bytes.min(4);
+            dst[..peel].copy_from_slice(&src_row[..peel]);
+            for i in 4..row_bytes {
+                dst[i] = src_row[i].wrapping_sub(src_row[i - 4]);
             }
         }
 

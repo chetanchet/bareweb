@@ -4,7 +4,14 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const MAX_POOLED_CONNS: usize = 16;
+const MAX_DNS_CACHE_ENTRIES: usize = 512;
+
+/// Thread-safe DNS cache shared across parallel HTTP clients.
+pub type SharedDnsCache = Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>;
 
 use crate::charset::decode_text;
 use crate::cookies::CookieJar;
@@ -55,8 +62,8 @@ pub struct HttpClient {
     pub policy: PrivacyPolicy,
     pub cookies: CookieJar,
     pub stats: PrivacyStats,
-    pool: Option<PooledConn>,
-    dns_cache: HashMap<String, Vec<SocketAddr>>,
+    pool: Vec<PooledConn>,
+    dns_cache: SharedDnsCache,
     /// Number of TCP/TLS handshakes performed by this client (for tests and diagnostics).
     pub connections_opened: usize,
 }
@@ -67,10 +74,20 @@ impl HttpClient {
             policy,
             cookies: CookieJar::new(),
             stats: PrivacyStats::default(),
-            pool: None,
-            dns_cache: HashMap::new(),
+            pool: Vec::new(),
+            dns_cache: Arc::new(Mutex::new(HashMap::new())),
             connections_opened: 0,
         }
+    }
+
+    /// Create an empty thread-safe DNS cache to share across crawl workers.
+    pub fn new_shared_dns_cache() -> SharedDnsCache {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    /// Replace this client's DNS cache with a shared cache.
+    pub fn set_shared_dns_cache(&mut self, cache: SharedDnsCache) {
+        self.dns_cache = cache;
     }
 
     pub fn get(&mut self, url: &str) -> Result<Response> {
@@ -449,17 +466,17 @@ impl HttpClient {
 
         let mut last_err: Option<NetError> = None;
         for attempt in 0..2 {
-            let reused = self.pool.as_ref().map(|p| p.key == key).unwrap_or(false);
-            if !reused {
-                self.pool = None;
-                match self.open_connection(url, is_tls, timeout, &key) {
-                    Ok(conn) => self.pool = Some(conn),
-                    Err(e) => return Err(e),
-                }
-            }
+            let (mut conn, reused) =
+                if let Some(pos) = self.pool.iter().rposition(|p| p.key == key) {
+                    (self.pool.remove(pos), true)
+                } else {
+                    match self.open_connection(url, is_tls, timeout, &key) {
+                        Ok(c) => (c, false),
+                        Err(e) => return Err(e),
+                    }
+                };
 
             let write_result = {
-                let conn = self.pool.as_mut().expect("pooled connection");
                 let stream = conn.reader.get_mut();
                 stream
                     .write_all(req.as_bytes())
@@ -474,7 +491,6 @@ impl HttpClient {
             };
 
             if let Err(e) = write_result {
-                self.pool = None;
                 last_err = Some(e.into());
                 if attempt == 0 {
                     continue;
@@ -482,20 +498,20 @@ impl HttpClient {
                 break;
             }
 
-            let read_result = {
-                let conn = self.pool.as_mut().expect("pooled connection");
-                read_http_response(&mut conn.reader, method == "HEAD", self.policy.max_response_bytes)
-            };
+            let read_result =
+                read_http_response(&mut conn.reader, method == "HEAD", self.policy.max_response_bytes);
 
             match read_result {
                 Ok(resp) => {
-                    if !response_keeps_alive(&resp) {
-                        self.pool = None;
+                    if response_keeps_alive(&resp) {
+                        if self.pool.len() >= MAX_POOLED_CONNS {
+                            self.pool.remove(0);
+                        }
+                        self.pool.push(conn);
                     }
                     return Ok(resp);
                 }
                 Err(e) => {
-                    self.pool = None;
                     last_err = Some(e);
                     if attempt == 0 && reused {
                         continue;
@@ -516,8 +532,13 @@ impl HttpClient {
         key: &ConnKey,
     ) -> Result<PooledConn> {
         let addr_str = url.connect_addr();
-        let addrs = if let Some(cached) = self.dns_cache.get(&addr_str) {
-            cached.clone()
+        let cached = self
+            .dns_cache
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&addr_str).cloned());
+        let addrs = if let Some(cached) = cached {
+            cached
         } else {
             let resolved: Vec<SocketAddr> = addr_str
                 .to_socket_addrs()
@@ -534,7 +555,12 @@ impl HttpClient {
                     format!("no addresses resolved for '{}'", addr_str),
                 )));
             }
-            self.dns_cache.insert(addr_str.clone(), resolved.clone());
+            if let Ok(mut cache) = self.dns_cache.lock() {
+                if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(addr_str.clone(), resolved.clone());
+            }
             resolved
         };
 

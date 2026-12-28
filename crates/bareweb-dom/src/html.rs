@@ -102,7 +102,7 @@ pub fn parse_html(input: &str) -> Document {
                     NodeKind::Element {
                         tag: tag.clone(),
                         attrs,
-                        computed: ComputedStyle::default(),
+                        computed: Box::new(ComputedStyle::default()),
                     },
                 );
 

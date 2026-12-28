@@ -1,12 +1,15 @@
 //! Headless browser session engine tying together networking, DOM, CSS, layout, and screenshots.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use bareweb_dom::{
-    apply_styles_for_viewport, build_form_submission, build_snapshot, format_agent_snapshot, parse_html,
-    resolve_url, set_input_value, Document, NodeId, NodeKind, PageSnapshot,
+    apply_styles_with_compiled, build_form_submission, build_snapshot, compile_stylesheet,
+    format_agent_snapshot, parse_html, resolve_url, set_input_value, CompiledStylesheet, Document,
+    NodeId, NodeKind, PageSnapshot,
 };
 use bareweb_js::{JsConfig, JsError, JsRuntime, JsStats};
 use bareweb_layout::{draw_chrome_bar, render_layout, LayoutResult};
@@ -16,6 +19,7 @@ use bareweb_layout::layout_document;
 use bareweb_layout::{decode_image_bytes, layout_document_with_images, ImageStore};
 use bareweb_net::{
     decode_text, encode_form, HttpClient, NetError, PrivacyPolicy, Response, RuntimeProfile,
+    SharedDnsCache,
 };
 
 use crate::json::JsonValue;
@@ -24,6 +28,19 @@ use crate::json::JsonValue;
 const MAX_EXTERNAL_STYLESHEETS: usize = 16;
 /// Maximum byte size allowed per external stylesheet.
 const MAX_STYLESHEET_BYTES: usize = 512 * 1024;
+/// Maximum entries kept in the in-memory stylesheet cache.
+const MAX_STYLESHEET_CACHE_ENTRIES: usize = 64;
+
+/// Cached stylesheet storing raw text plus its compiled index for the last viewport width.
+#[derive(Clone, Debug)]
+pub struct CachedStylesheet {
+    pub raw: Arc<str>,
+    pub compiled_viewport: u32,
+    pub compiled: Arc<CompiledStylesheet>,
+}
+
+/// Thread-safe stylesheet cache shared across parallel crawl workers.
+pub type SharedStylesheetCache = Arc<Mutex<HashMap<String, CachedStylesheet>>>;
 
 /// Configuration for a `BrowserSession`, mirroring `PrivacyPolicy` plus viewport & CSS options.
 #[derive(Debug, Clone)]
@@ -43,6 +60,7 @@ pub struct SessionConfig {
     pub custom_blocked_domains: Vec<String>,
     pub viewport: (u32, u32),
     pub fetch_stylesheets: bool,
+    pub keep_history: bool,
     pub enable_js: bool,
     pub js_memory_limit_mb: usize,
     pub js_timeout_ms: u64,
@@ -67,6 +85,7 @@ impl Default for SessionConfig {
             custom_blocked_domains: policy.custom_blocked_domains,
             viewport: (1024, 768),
             fetch_stylesheets: true,
+            keep_history: true,
             enable_js: false,
             js_memory_limit_mb: 16,
             js_timeout_ms: 2000,
@@ -94,6 +113,7 @@ impl SessionConfig {
             custom_blocked_domains: policy.custom_blocked_domains,
             viewport: (1024, 768),
             fetch_stylesheets: true,
+            keep_history: true,
             enable_js: profile.default_enable_js(),
             js_memory_limit_mb: 16,
             js_timeout_ms: 2000,
@@ -371,15 +391,18 @@ pub struct BrowserSession {
     pub is_tls: bool,
     pub was_upgraded_https: bool,
     pub fetch_stylesheets: bool,
+    pub keep_history: bool,
     pub stylesheets_loaded: usize,
     pub stylesheets_skipped: usize,
-    stylesheet_cache: std::collections::HashMap<String, String>,
+    stylesheet_cache: SharedStylesheetCache,
+    current_compiled_sheets: Vec<Arc<CompiledStylesheet>>,
 }
 
 impl BrowserSession {
     pub fn new(config: SessionConfig) -> Self {
         let viewport = (config.viewport.0.max(1), config.viewport.1.max(1));
         let fetch_stylesheets = config.fetch_stylesheets;
+        let keep_history = config.keep_history;
         let js = if config.enable_js {
             let js_cfg = JsConfig {
                 memory_limit_bytes: config.js_memory_limit_mb.max(1).saturating_mul(1024 * 1024),
@@ -405,10 +428,27 @@ impl BrowserSession {
             is_tls: false,
             was_upgraded_https: false,
             fetch_stylesheets,
+            keep_history,
             stylesheets_loaded: 0,
             stylesheets_skipped: 0,
-            stylesheet_cache: std::collections::HashMap::new(),
+            stylesheet_cache: Arc::new(Mutex::new(HashMap::new())),
+            current_compiled_sheets: Vec::new(),
         }
+    }
+
+    /// Create an empty thread-safe compiled stylesheet cache to share across crawl workers.
+    pub fn new_shared_stylesheet_cache() -> SharedStylesheetCache {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    /// Attach shared DNS and compiled-stylesheet caches (used by parallel batch crawls).
+    pub fn set_shared_caches(
+        &mut self,
+        dns_cache: SharedDnsCache,
+        stylesheet_cache: SharedStylesheetCache,
+    ) {
+        self.client.set_shared_dns_cache(dns_cache);
+        self.stylesheet_cache = stylesheet_cache;
     }
 
     pub fn with_defaults() -> Self {
@@ -940,75 +980,120 @@ impl BrowserSession {
             .map(|b| resolve_url(&resp.url, &b))
             .unwrap_or_else(|| resp.url.clone());
 
-        let (stylesheets, css_skipped_count) = if self.fetch_stylesheets {
-            self.fetch_external_stylesheets(&doc, &base_url)
+        let (raw_sheets, compiled_sheets, css_skipped_count) = if self.fetch_stylesheets {
+            self.fetch_external_stylesheets(&doc, &base_url, self.keep_history)
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), Vec::new(), 0)
         };
 
-        let entry = HistoryEntry {
-            url: resp.url,
-            status: resp.status,
-            body: resp.body,
-            content_type: resp.content_type,
-            is_tls: resp.is_tls,
-            was_upgraded_https: resp.was_upgraded_https,
-            stylesheets,
-            css_skipped_count,
-        };
+        let url = resp.url;
+        let status = resp.status;
+        let is_tls = resp.is_tls;
+        let was_upgraded_https = resp.was_upgraded_https;
 
-        if push_history {
-            if let Some(idx) = self.history_idx {
-                self.history.truncate(idx + 1);
+        if self.keep_history {
+            let entry = HistoryEntry {
+                url: url.clone(),
+                status,
+                body: resp.body,
+                content_type: resp.content_type,
+                is_tls,
+                was_upgraded_https,
+                stylesheets: raw_sheets,
+                css_skipped_count,
+            };
+            if push_history {
+                if let Some(idx) = self.history_idx {
+                    self.history.truncate(idx + 1);
+                }
+                self.history.push(entry);
+                self.history_idx = Some(self.history.len() - 1);
+            } else if let Some(idx) = self.history_idx {
+                self.history[idx] = entry;
+            } else {
+                self.history.push(entry);
+                self.history_idx = Some(0);
             }
-            self.history.push(entry.clone());
-            self.history_idx = Some(self.history.len() - 1);
-        } else if let Some(idx) = self.history_idx {
-            self.history[idx] = entry.clone();
         } else {
-            self.history.push(entry.clone());
-            self.history_idx = Some(0);
+            self.history.clear();
+            self.history_idx = None;
         }
 
-        self.apply_parsed(doc, &entry);
+        self.apply_parsed(
+            doc,
+            &url,
+            status,
+            is_tls,
+            was_upgraded_https,
+            compiled_sheets,
+            css_skipped_count,
+        );
         self.snapshot.as_ref().ok_or(AgentError::NoDocument)
     }
 
     fn apply_entry(&mut self, entry: &HistoryEntry) {
         let html = decode_entry_html(&entry.body, &entry.content_type);
         let doc = parse_html(&html);
-        self.apply_parsed(doc, entry);
+        let viewport_w = self.viewport.0 as f32;
+        let compiled_sheets: Vec<Arc<CompiledStylesheet>> = entry
+            .stylesheets
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| Arc::new(compile_stylesheet(s, viewport_w)))
+            .collect();
+        self.apply_parsed(
+            doc,
+            &entry.url,
+            entry.status,
+            entry.is_tls,
+            entry.was_upgraded_https,
+            compiled_sheets,
+            entry.css_skipped_count,
+        );
     }
 
-    fn apply_parsed(&mut self, mut doc: Document, entry: &HistoryEntry) {
-        let css_refs: Vec<&str> = entry.stylesheets.iter().map(|s| s.as_str()).collect();
-        apply_styles_for_viewport(&mut doc, &css_refs, self.viewport.0 as f32);
+    #[allow(clippy::too_many_arguments)]
+    fn apply_parsed(
+        &mut self,
+        mut doc: Document,
+        url: &str,
+        status: u16,
+        is_tls: bool,
+        was_upgraded_https: bool,
+        compiled_sheets: Vec<Arc<CompiledStylesheet>>,
+        css_skipped_count: usize,
+    ) {
+        let css_refs: Vec<&CompiledStylesheet> =
+            compiled_sheets.iter().map(|s| s.as_ref()).collect();
+        let viewport_w = self.viewport.0 as f32;
+        apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
 
         let base_url = doc
             .base_url()
-            .map(|b| resolve_url(&entry.url, &b))
-            .unwrap_or_else(|| entry.url.clone());
+            .map(|b| resolve_url(url, &b))
+            .unwrap_or_else(|| url.to_string());
 
         if let Some(js) = self.js.as_mut() {
             if js.reset().is_ok() {
                 js.execute_page_scripts(&mut doc, &mut self.client, &base_url);
                 js.flush_timers(&mut doc, &mut self.client, &base_url, 100);
-                apply_styles_for_viewport(&mut doc, &css_refs, self.viewport.0 as f32);
+                apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
             }
         }
 
         let effective_base = doc
             .base_url()
-            .map(|b| resolve_url(&entry.url, &b))
-            .unwrap_or_else(|| entry.url.clone());
+            .map(|b| resolve_url(url, &b))
+            .unwrap_or_else(|| url.to_string());
         let snapshot = build_snapshot(&doc, &effective_base);
 
-        self.current_url = entry.url.clone();
-        self.current_status = entry.status;
-        self.is_tls = entry.is_tls;
-        self.was_upgraded_https = entry.was_upgraded_https;
-        self.stylesheets_loaded = entry.stylesheets.len();
-        self.stylesheets_skipped = entry.css_skipped_count;
+        self.current_url = url.to_string();
+        self.current_status = status;
+        self.is_tls = is_tls;
+        self.was_upgraded_https = was_upgraded_https;
+        self.stylesheets_loaded = compiled_sheets.len();
+        self.stylesheets_skipped = css_skipped_count;
+        self.current_compiled_sheets = compiled_sheets;
         self.doc = Some(doc);
         self.snapshot = Some(snapshot);
         // Layout is deferred until a screenshot, hit-test, or viewport paint needs it.
@@ -1069,12 +1154,19 @@ impl BrowserSession {
         store
     }
 
-    fn fetch_external_stylesheets(&mut self, doc: &Document, base_url: &str) -> (Vec<String>, usize) {
-        let mut sheets = Vec::new();
+    fn fetch_external_stylesheets(
+        &mut self,
+        doc: &Document,
+        base_url: &str,
+        want_raw: bool,
+    ) -> (Vec<String>, Vec<Arc<CompiledStylesheet>>, usize) {
+        let mut raw_sheets = Vec::new();
+        let mut compiled_sheets = Vec::new();
         let mut skipped = 0usize;
+        let viewport_w = self.viewport.0;
 
         for link_id in doc.find_all_by_tag("link") {
-            if sheets.len() >= MAX_EXTERNAL_STYLESHEETS {
+            if compiled_sheets.len() >= MAX_EXTERNAL_STYLESHEETS {
                 skipped += 1;
                 continue;
             }
@@ -1093,15 +1185,57 @@ impl BrowserSession {
                 continue;
             }
             let resolved = resolve_url(base_url, href);
-            if let Some(cached) = self.stylesheet_cache.get(&resolved) {
-                sheets.push(cached.clone());
+
+            let cached = self
+                .stylesheet_cache
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&resolved).cloned());
+            if let Some(entry) = cached {
+                let compiled = if entry.compiled_viewport == viewport_w {
+                    Arc::clone(&entry.compiled)
+                } else {
+                    let recompiled = Arc::new(compile_stylesheet(&entry.raw, viewport_w as f32));
+                    if let Ok(mut cache) = self.stylesheet_cache.lock() {
+                        if let Some(slot) = cache.get_mut(&resolved) {
+                            slot.compiled_viewport = viewport_w;
+                            slot.compiled = Arc::clone(&recompiled);
+                        }
+                    }
+                    recompiled
+                };
+                if want_raw {
+                    raw_sheets.push(entry.raw.to_string());
+                }
+                compiled_sheets.push(compiled);
                 continue;
             }
+
             match self.client.fetch_subresource(&resolved, Some(base_url)) {
-                Ok(resp) if (200..300).contains(&resp.status) && resp.body.len() <= MAX_STYLESHEET_BYTES => {
+                Ok(resp)
+                    if (200..300).contains(&resp.status)
+                        && resp.body.len() <= MAX_STYLESHEET_BYTES =>
+                {
                     let text = resp.text();
-                    self.stylesheet_cache.insert(resolved, text.clone());
-                    sheets.push(text);
+                    let raw: Arc<str> = Arc::from(text.as_str());
+                    let compiled = Arc::new(compile_stylesheet(&text, viewport_w as f32));
+                    if let Ok(mut cache) = self.stylesheet_cache.lock() {
+                        if cache.len() >= MAX_STYLESHEET_CACHE_ENTRIES {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            resolved,
+                            CachedStylesheet {
+                                raw: Arc::clone(&raw),
+                                compiled_viewport: viewport_w,
+                                compiled: Arc::clone(&compiled),
+                            },
+                        );
+                    }
+                    if want_raw {
+                        raw_sheets.push(text);
+                    }
+                    compiled_sheets.push(compiled);
                 }
                 _ => {
                     skipped += 1;
@@ -1109,19 +1243,19 @@ impl BrowserSession {
             }
         }
 
-        (sheets, skipped)
+        (raw_sheets, compiled_sheets, skipped)
     }
 
     fn refresh_view(&mut self) {
         let base_url = self.effective_base_url();
-        let sheets: Vec<String> = self
-            .history_idx
-            .and_then(|idx| self.history.get(idx))
-            .map(|entry| entry.stylesheets.clone())
-            .unwrap_or_default();
-        let css_refs: Vec<&str> = sheets.iter().map(|s| s.as_str()).collect();
+        let viewport_w = self.viewport.0 as f32;
         if let Some(doc) = self.doc.as_mut() {
-            apply_styles_for_viewport(doc, &css_refs, self.viewport.0 as f32);
+            let css_refs: Vec<&CompiledStylesheet> = self
+                .current_compiled_sheets
+                .iter()
+                .map(|s| s.as_ref())
+                .collect();
+            apply_styles_with_compiled(doc, &css_refs, viewport_w);
             self.snapshot = Some(build_snapshot(doc, &base_url));
         }
         self.layout = None;

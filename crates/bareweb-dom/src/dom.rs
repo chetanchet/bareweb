@@ -35,7 +35,7 @@ pub enum NodeKind {
     Element {
         tag: String,
         attrs: Vec<(String, String)>,
-        computed: ComputedStyle,
+        computed: Box<ComputedStyle>,
     },
     Text(String),
     Comment(String),
@@ -228,7 +228,7 @@ impl Document {
             NodeKind::Element {
                 tag: tag.to_ascii_lowercase(),
                 attrs: Vec::new(),
-                computed: ComputedStyle::default(),
+                computed: Box::new(ComputedStyle::default()),
             },
         )
     }
