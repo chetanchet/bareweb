@@ -14,7 +14,7 @@ use bareweb_agent::{
     run_http_server, run_mcp_stdio_loop, run_stdio_loop, BrowserSession, SessionConfig,
 };
 use interactive::run_interactive;
-use render::{format_dump, format_stats, save_screenshot_with_chrome};
+use render::{format_dump, format_stats, save_screenshot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -88,7 +88,7 @@ fn run() -> Result<(), String> {
                 }
                 return Err(format!("failed to load '{}': {}", url, e));
             }
-            save_screenshot_with_chrome(&mut session, &out_path)?;
+            save_screenshot(&mut session, &out_path, cfg.options.screenshot_chrome)?;
             if cfg.options.show_stats {
                 eprint!("{}", format_stats(&session));
             }

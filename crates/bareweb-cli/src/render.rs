@@ -189,8 +189,15 @@ pub fn format_dump(session: &mut BrowserSession, format: DumpFormat) -> Result<S
     }
 }
 
-/// Renders the current page into a PNG or PPM file with a minimal browser chrome bar.
-pub fn save_screenshot_with_chrome(session: &mut BrowserSession, path: &str) -> Result<(), String> {
+/// Renders the current page into a PNG or PPM file.
+///
+/// By default the image is a clean viewport starting at `y = 0`. Pass
+/// `with_chrome` to shift the page down and draw the URL/TLS/blk chrome bar.
+pub fn save_screenshot(
+    session: &mut BrowserSession,
+    path: &str,
+    with_chrome: bool,
+) -> Result<(), String> {
     session
         .ensure_layout()
         .map_err(|e| format!("layout failed: {}", e))?;
@@ -199,7 +206,11 @@ pub fn save_screenshot_with_chrome(session: &mut BrowserSession, path: &str) -> 
         .as_ref()
         .ok_or_else(|| "no layout available to render".to_string())?;
 
-    let chrome_height = CHROME_BAR_HEIGHT as i32;
+    let chrome_height = if with_chrome {
+        CHROME_BAR_HEIGHT as i32
+    } else {
+        0
+    };
     let white = Color {
         r: 255,
         g: 255,
@@ -207,13 +218,15 @@ pub fn save_screenshot_with_chrome(session: &mut BrowserSession, path: &str) -> 
         a: 255,
     };
     let mut fb = render_layout(layout, -chrome_height, white);
-    let badge = tls_indicator(
-        &session.current_url,
-        session.is_tls,
-        session.was_upgraded_https,
-    );
-    let blocked = session.client.stats.blocked_requests;
-    draw_chrome_bar(&mut fb, &session.current_url, badge, blocked);
+    if with_chrome {
+        let badge = tls_indicator(
+            &session.current_url,
+            session.is_tls,
+            session.was_upgraded_https,
+        );
+        let blocked = session.client.stats.blocked_requests;
+        draw_chrome_bar(&mut fb, &session.current_url, badge, blocked);
+    }
 
     let lower = path.to_ascii_lowercase();
     let bytes = if lower.ends_with(".ppm") {
@@ -301,7 +314,7 @@ pub fn format_stats(session: &BrowserSession) -> String {
             out.push_str(&format!("  last_error:     {}\n", err));
         }
     } else {
-        out.push_str("JavaScript:       OFF (default; pass --js to enable)\n");
+        out.push_str("JavaScript:       OFF (pass --js or --profile compat to enable)\n");
     }
     out.push_str("Telemetry:        NONE\n");
     out.push_str("Disk storage:     NONE (in-memory cookies only)\n");
@@ -353,5 +366,89 @@ mod tests {
 
         let h_on = format_header("https://example.org", 200, true, false, 0, true);
         assert!(h_on.contains("[JS]"));
+    }
+
+    fn unique_tmp_path(name: &str) -> String {
+        format!(
+            "/tmp/bareweb_cli_{}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            name
+        )
+    }
+
+    fn ppm_pixel(bytes: &[u8], x: u32, y: u32) -> (u8, u8, u8) {
+        assert!(bytes.starts_with(b"P6\n"), "expected PPM P6 screenshot");
+        let mut idx = 3usize;
+        let parse_u32 = |bytes: &[u8], idx: &mut usize| -> u32 {
+            while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+                *idx += 1;
+            }
+            let start = *idx;
+            while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
+                *idx += 1;
+            }
+            std::str::from_utf8(&bytes[start..*idx])
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let width = parse_u32(bytes, &mut idx);
+        let height = parse_u32(bytes, &mut idx);
+        let maxval = parse_u32(bytes, &mut idx);
+        assert_eq!(maxval, 255);
+        assert!(idx < bytes.len() && bytes[idx].is_ascii_whitespace());
+        idx += 1;
+        assert!(x < width && y < height);
+        let offset = idx + ((y * width + x) as usize) * 3;
+        (bytes[offset], bytes[offset + 1], bytes[offset + 2])
+    }
+
+    fn red_page_session() -> BrowserSession {
+        let mut cfg =
+            bareweb_agent::SessionConfig::for_profile(crate::args::RuntimeProfile::Compat);
+        cfg.viewport = (160, 100);
+        let mut session = BrowserSession::new(cfg);
+        session
+            .navigate(
+                "data:text/html,<html style='background:red'><body style='margin:0;background:red'><div style='width:160px;height:80px;background:red'></div></body></html>",
+            )
+            .expect("navigate red fixture");
+        session
+    }
+
+    #[test]
+    fn screenshot_defaults_to_viewport_and_chrome_flag_draws_bar() {
+        let mut session = red_page_session();
+        let clean_path = unique_tmp_path("clean.ppm");
+        let chrome_path = unique_tmp_path("chrome.ppm");
+
+        save_screenshot(&mut session, &clean_path, false).unwrap();
+        let clean = std::fs::read(&clean_path).unwrap();
+        assert_ne!(
+            ppm_pixel(&clean, 0, 0),
+            (240, 242, 245),
+            "default screenshot should start with the page, not the chrome bar"
+        );
+        assert_eq!(
+            ppm_pixel(&clean, 80, 20),
+            (255, 0, 0),
+            "page content should paint near y=0 in a viewport-only screenshot"
+        );
+
+        save_screenshot(&mut session, &chrome_path, true).unwrap();
+        let chrome = std::fs::read(&chrome_path).unwrap();
+        assert_eq!(ppm_pixel(&chrome, 0, 0), (240, 242, 245));
+        assert_eq!(
+            ppm_pixel(&chrome, 80, 20 + CHROME_BAR_HEIGHT),
+            (255, 0, 0),
+            "page content should start below the chrome bar"
+        );
+
+        let _ = std::fs::remove_file(&clean_path);
+        let _ = std::fs::remove_file(&chrome_path);
     }
 }

@@ -71,11 +71,12 @@ In a TTY, single-key navigation is active (`b` back, `r` reload, `l` list links,
 ### Profiles
 
 ```bash
-# privacy (default): HTTPS-only, tracker blocking, DNT/GPC, JavaScript off
-bareweb --profile privacy https://example.org
-
-# compat: sandboxed QuickJS-ng on, compatible User-Agent, relaxed privacy blocks
+# compat (default): sandboxed QuickJS-ng on, compatible User-Agent, relaxed privacy blocks
+bareweb https://example.org
 bareweb --profile compat https://example.org
+
+# privacy: HTTPS-only, tracker blocking, DNT/GPC, JavaScript off
+bareweb --profile privacy https://example.org
 ```
 
 Explicit flags (`--js`, `--no-js`, `--allow-http`, `--https-only`, `--block`, `--no-block`) override the selected profile.
@@ -92,20 +93,24 @@ bareweb --headless --dump links https://example.org
 # Multi-URL crawl with parallel workers (-j / --jobs, 1..=64)
 bareweb --headless --dump markdown -j 4 https://example.org/a https://example.org/b
 
+# Clean viewport screenshot (no URL/status chrome bar)
 bareweb --headless --screenshot out.png --viewport 1280x720 https://example.org
+
+# Include the top URL/TLS/blk chrome bar
+bareweb --headless --chrome --screenshot out.png --viewport 1280x720 https://example.org
 ```
 
 ### MCP server for Claude Code and Cursor
 
 ```bash
 bareweb mcp
-bareweb mcp --profile compat
+bareweb mcp --profile privacy
 ```
 
 Claude Code:
 
 ```bash
-claude mcp add bareweb -- /absolute/path/to/bareweb mcp --profile privacy
+claude mcp add bareweb -- /absolute/path/to/bareweb mcp
 ```
 
 Cursor (`.cursor/mcp.json`) or a project `.mcp.json`:
@@ -115,13 +120,13 @@ Cursor (`.cursor/mcp.json`) or a project `.mcp.json`:
   "mcpServers": {
     "bareweb": {
       "command": "/absolute/path/to/bareweb",
-      "args": ["mcp", "--profile", "privacy"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Use `--profile compat` when the client needs sandboxed JavaScript by default. stdout is reserved for MCP JSON-RPC; diagnostics go to stderr.
+The default `compat` profile enables sandboxed JavaScript. Pass `--profile privacy` for JS off, HTTPS-only, and tracker blocking. MCP `screenshot` returns a clean viewport image; pass `"chrome": true` to include the URL/status bar. stdout is reserved for MCP JSON-RPC; diagnostics go to stderr.
 
 ### Agent interfaces
 
@@ -139,27 +144,28 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 | Navigation | `navigate`, `back`, `forward`, `reload` |
 | Page content | `snapshot` (`json`, `agent`, `text`, `markdown`), `extract_links`, `extract_text` |
 | Interaction | `click`, `fill`, `submit` |
-| Rendering | `set_viewport`, `screenshot` (MCP image content, or a `.png`/`.ppm` file when `path` is set) |
-| JavaScript | `eval`, `console`, `wait_timers` (require `--js` or `--profile compat`) |
+| Rendering | `set_viewport`, `screenshot` (clean viewport MCP image by default, or a `.png`/`.ppm` file when `path` is set; `chrome: true` draws the URL/status bar) |
+| JavaScript | `eval`, `console`, `wait_timers` (on by default in `compat`; require `--js` when using `--profile privacy`) |
 | Session & privacy | `stats`, `cookies_clear`, `block_domain` |
 
 ## Privacy & Security
 
-- **JavaScript off by default** in `privacy`. When enabled, QuickJS-ng runs sandboxed: vendored core only (no `quickjs-libc`, filesystem, or process access), a fresh realm per navigation, a 16 MiB heap limit (`--js-mem`), and a 2000 ms per-turn timeout (`--js-timeout`).
-- **HTTPS-only by default.** Plain HTTP to non-localhost hosts is refused unless `--allow-http` is passed. TLS verifies certificates, hostname, and SNI.
-- **Tracker/ad blocking and tracking-parameter stripping** on by default; extend with `--blocklist <file>`.
+- **JavaScript on by default** in the `compat` profile. Pass `--profile privacy` or `--no-js` to turn it off. When enabled, QuickJS-ng runs sandboxed: vendored core only (no `quickjs-libc`, filesystem, or process access), a fresh realm per navigation, a 16 MiB heap limit (`--js-mem`), and a 2000 ms per-turn timeout (`--js-timeout`).
+- **HTTPS-only in `privacy`.** The default `compat` profile allows plain HTTP; pass `--https-only` or `--profile privacy` to refuse non-localhost HTTP. TLS verifies certificates, hostname, and SNI.
+- **Tracker/ad blocking and tracking-parameter stripping** on in `privacy`; extend with `--blocklist <file>`. Re-enable blocking in `compat` with `--block`.
 - **In-memory only.** Cookies, storage, and history are never written to disk. Third-party cookies are blocked and cross-origin `Referer` is suppressed.
 - **Hard limits.** Response cap `--max-bytes` (default 8 MiB, applied after decompression), network timeout `--timeout` (default 15 s), and a 10-hop redirect cap.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--profile privacy\|compat` | `privacy` | Select privacy-first or compatibility/automation defaults |
-| `--allow-http` | off in `privacy` | Allow plain HTTP for non-localhost hosts |
+| `--profile privacy\|compat` | `compat` | Select compatibility/automation or privacy-first defaults |
+| `--allow-http` | on in `compat` | Allow plain HTTP for non-localhost hosts |
 | `--https-only` | on in `privacy` | Force HTTPS-only even in `--profile compat` |
 | `--no-block` / `--block` | blocking on in `privacy` | Disable / re-enable tracker blocking |
 | `--blocklist <file>` | none | Load additional hosts/domains to block |
 | `--no-css` | off | Skip fetching external stylesheets |
-| `--js` / `--no-js` | JS off in `privacy` | Enable / disable sandboxed QuickJS-ng |
+| `--js` / `--no-js` | JS on in `compat` | Enable / disable sandboxed QuickJS-ng |
+| `--chrome` | off | Include the URL/TLS/blk chrome bar in `--screenshot` output |
 | `--js-mem <mb>` | `16` | QuickJS-ng heap limit in MB |
 | `--js-timeout <ms>` | `2000` | QuickJS-ng per-turn timeout in ms |
 | `--viewport <WxH>` | `1024x768` | Layout viewport dimensions |
@@ -195,6 +201,7 @@ bareweb uses a small software renderer. Screenshots are useful for layout debugg
 - Basic `float: left/right` so a sidebar can sit beside in-flow content.
 - `display: none`, the HTML `hidden` attribute, `visibility: hidden`, and collapsed `width:0; height:0; overflow:hidden` boxes are omitted from layout and paint.
 - Default build: 8×16 bitmap font and compact image placeholders. Tiny UI images and SVGs use a small box instead of a large `[img: …]` label.
+- `--screenshot` writes a clean page viewport by default; `--chrome` adds the top URL/TLS/blk bar.
 - `--gui`: X11 window (loaded at runtime) with Back/Forward, URL bar, loading indicator, wheel scrolling, and text-input editing.
 - `--features visual`: system FreeType/Fontconfig fonts and PNG/JPEG decoding. WebP decoding is enabled only when system `libwebp` is available at build time.
 

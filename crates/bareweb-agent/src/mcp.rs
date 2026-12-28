@@ -156,7 +156,7 @@ impl<'a> McpServer<'a> {
                 (
                     "instructions",
                     JsonValue::string(
-                        "Drive a headless bareweb session. Call navigate first, then snapshot/click/fill/submit. Use --profile privacy (default, JS off) or --profile compat (sandboxed JS on). screenshot returns a PNG image unless path is set.",
+                        "Drive a headless bareweb session. Call navigate first, then snapshot/click/fill/submit. Default profile is compat (sandboxed JS on); pass --profile privacy for JS off. screenshot returns a clean viewport PNG unless path is set; pass chrome=true to include the URL/status bar.",
                     ),
                 ),
             ]),

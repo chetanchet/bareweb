@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Write};
 
 use crate::render::{
-    format_header, format_interactive_text, format_links, format_stats, save_screenshot_with_chrome,
+    format_header, format_interactive_text, format_links, format_stats, save_screenshot,
 };
 use crate::term::{read_command_line, read_key, Key, RawModeGuard};
 use bareweb_agent::BrowserSession;
@@ -79,7 +79,8 @@ pub fn run_interactive(
 
 fn print_welcome() {
     println!("bareweb 0.1.0 — zero-Google, privacy-first minimal browser");
-    println!("Defaults: HTTPS-only | tracker blocker ON | JS OFF (opt-in --js) | no telemetry | in-memory cookies");
+    println!("Defaults: compat profile | JS ON | HTTP allowed | tracker blocker OFF | no telemetry | in-memory cookies");
+    println!("Privacy: pass --profile privacy for HTTPS-only, tracker blocking, and JS off.");
     println!("Commands: g <url> | <N>/c <ref> | f <ref> <val> | s <ref> | js <expr> | console | wait [ms] | b | fw | r | l | p <file.png> | t | info | clear | q");
 }
 
@@ -98,7 +99,7 @@ Commands:
   fw                 Forward in session history
   r                  Reload current page
   l                  List numbered links
-  p <file.png|.ppm>  Save screenshot with chrome bar
+  p <file.png|.ppm>  Save a viewport screenshot (no chrome bar)
   t                  Toggle view mode (text / markdown / agent)
   info | stats       Show security, privacy, JS, DOM, and RSS memory stats
   clear              Clear in-memory cookies (and JS storage when --js)
@@ -430,7 +431,7 @@ fn exec_command(
             if rest.is_empty() {
                 eprintln!("usage: p <file.png|file.ppm>");
             } else {
-                match save_screenshot_with_chrome(session, rest) {
+                match save_screenshot(session, rest, false) {
                     Ok(()) => println!("saved screenshot to {}", rest),
                     Err(e) => eprintln!("screenshot '{}': {}", rest, e),
                 }
