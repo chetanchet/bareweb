@@ -3,11 +3,9 @@
 //! that map GUI clicks directly back to `bareweb_dom::NodeId`s.
 
 use bareweb_dom::{
-    AlignItems, AlignSelf, Color, ComputedStyle, Display, Document, FlexBasis, Float, FontFamily,
-    NodeId, NodeKind, TextAlign,
+    AlignItems, AlignSelf, BoxSizing, Color, ComputedStyle, Display, Document, FlexBasis, Float,
+    FontFamily, NodeId, NodeKind, Position, TextAlign,
 };
-
-use crate::extra_css::{resolve_extra_styles, BoxSizing, ExtraStyleMap, Position};
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::framebuffer::Framebuffer;
 use crate::image::{parse_dim_attr, resolve_image_size, ImageStore};
@@ -236,7 +234,6 @@ pub(crate) struct Layouter<'a> {
     pub(crate) float_right: i32,
     pub(crate) float_bottom: i32,
     pub(crate) last_cell_used_width: i32,
-    pub(crate) extra: ExtraStyleMap,
     pub(crate) viewport_w: i32,
     pub(crate) viewport_h: i32,
     deferred_out_of_flow: Vec<OutOfFlow>,
@@ -250,7 +247,6 @@ impl<'a> Layouter<'a> {
     fn new(
         doc: &'a Document,
         images: &'a ImageStore,
-        extra: ExtraStyleMap,
         viewport_w: i32,
         viewport_h: i32,
     ) -> Self {
@@ -266,7 +262,6 @@ impl<'a> Layouter<'a> {
             float_right: 0,
             float_bottom: 0,
             last_cell_used_width: 0,
-            extra,
             viewport_w,
             viewport_h,
             deferred_out_of_flow: Vec::new(),
@@ -428,8 +423,7 @@ impl<'a> Layouter<'a> {
                         _ => {}
                     }
 
-                    let extra = self.extra.get(child_id);
-                    if extra.position.is_out_of_flow() {
+                    if computed.position.is_out_of_flow() {
                         inline_ctx.flush_all(self, cursor_y);
                         self.defer_out_of_flow(child_id);
                         inline_ctx.reset(*cursor_y);
@@ -447,21 +441,6 @@ impl<'a> Layouter<'a> {
 
                     match computed.display {
                         Display::None => continue,
-                        Display::Inline if extra.is_grid() => {
-                            inline_ctx.flush_all(self, cursor_y);
-                            let (fx, fw) = self.flow_box(x, avail_w, *cursor_y);
-                            self.layout_block(
-                                child_id,
-                                tag_l,
-                                computed,
-                                fx,
-                                fw,
-                                cursor_y,
-                                &child_style,
-                            );
-                            let (fx, fw) = self.flow_box(x, avail_w, *cursor_y);
-                            inline_ctx = InlineCursor::new(fx, fw, *cursor_y, inherited.align);
-                        }
                         Display::Inline => {
                             // Inline container (e.g., <a>, <span>, <strong>, <em>, <code>)
                             let hit = if tag_l == "a" {
@@ -601,8 +580,7 @@ impl<'a> Layouter<'a> {
                         inline_ctx.force_break(self, style.scale);
                         continue;
                     }
-                    let nested_extra = self.extra.get(cid);
-                    if nested_extra.position.is_out_of_flow() {
+                    if computed.position.is_out_of_flow() {
                         self.defer_out_of_flow(cid);
                         continue;
                     }
@@ -832,13 +810,12 @@ impl<'a> Layouter<'a> {
         let mut box_x = parent_x + ml;
         let max_box_w = (parent_w - ml - mr).max(GLYPH_WIDTH as i32);
         // Tables resolve percentage/fixed widths themselves so nested `%` is not applied twice.
-        let extra = self.extra.get(node_id);
         let border = px_i32(computed.border_width);
         let explicit_w = if computed.display.is_table() {
             None
         } else {
             resolve_used_width(computed, max_box_w).map(|w| {
-                used_border_box_size(w, pl + pr, border, extra.box_sizing)
+                used_border_box_size(w, pl + pr, border, computed.box_sizing)
             })
         };
         let mut box_w = match explicit_w {
@@ -851,7 +828,7 @@ impl<'a> Layouter<'a> {
         let box_start = self.boxes.len();
 
         // Reserve space for background fill if element has a visible background color.
-        let radius = extra.border_radius.resolve(box_w.min(self.viewport_h.max(box_w)));
+        let radius = computed.border_radius.resolve(box_w.min(self.viewport_h.max(box_w)));
         let bg_cmd_idx = computed.background.and_then(|bg| {
             if bg.a > 0 {
                 let idx = self.commands.len();
@@ -902,7 +879,7 @@ impl<'a> Layouter<'a> {
             });
         }
 
-        if extra.is_grid() {
+        if computed.display.is_grid() {
             crate::grid::layout_grid(self, node_id, computed, content_x, content_w, &mut inner_y, style);
         } else if computed.display.is_table() {
             self.layout_table(node_id, computed, content_x, content_w, &mut inner_y, style);
@@ -937,7 +914,7 @@ impl<'a> Layouter<'a> {
 
         let mut box_h = (inner_y + pb) - box_top;
         if let Some(h) = resolve_used_height(computed, self.viewport_h) {
-            let used_h = used_border_box_size(h, pt + pb, border, extra.box_sizing);
+            let used_h = used_border_box_size(h, pt + pb, border, computed.box_sizing);
             if used_h > 0 {
                 box_h = box_h.max(used_h);
             }
@@ -966,7 +943,7 @@ impl<'a> Layouter<'a> {
 
         self.record_box(node_id, box_x, box_top, box_w, box_h);
 
-        if extra.position.is_positioned() {
+        if computed.position.is_positioned() {
             self.positioned_boxes.push((
                 node_id,
                 ContainingBlock {
@@ -978,16 +955,16 @@ impl<'a> Layouter<'a> {
             ));
         }
 
-        if extra.position == Position::Relative || extra.position == Position::Sticky {
-            let dx = extra
+        if computed.position == Position::Relative || computed.position == Position::Sticky {
+            let dx = computed
                 .left
                 .map(|l| l.resolve(max_box_w))
-                .or_else(|| extra.right.map(|r| -r.resolve(max_box_w)))
+                .or_else(|| computed.right.map(|r| -r.resolve(max_box_w)))
                 .unwrap_or(0);
-            let dy = extra
+            let dy = computed
                 .top
                 .map(|t| t.resolve(self.viewport_h))
-                .or_else(|| extra.bottom.map(|b| -b.resolve(self.viewport_h)))
+                .or_else(|| computed.bottom.map(|b| -b.resolve(self.viewport_h)))
                 .unwrap_or(0);
             if dx != 0 || dy != 0 {
                 self.translate_range(
@@ -1001,10 +978,10 @@ impl<'a> Layouter<'a> {
                     dy,
                 );
             }
-            if extra.position == Position::Sticky {
+            if computed.position == Position::Sticky {
                 self.sticky_pending.push(StickyLayer {
                     orig_y: box_top + dy,
-                    top: extra.top.map(|t| t.resolve(self.viewport_h)).unwrap_or(0),
+                    top: computed.top.map(|t| t.resolve(self.viewport_h)).unwrap_or(0),
                     height: box_h,
                     cmd_start,
                     cmd_end: self.commands.len(),
@@ -1014,8 +991,8 @@ impl<'a> Layouter<'a> {
             }
         }
 
-        if extra.opacity < 0.999 {
-            apply_opacity_range(&mut self.commands[cmd_start..], extra.opacity);
+        if computed.opacity < 0.999 {
+            apply_opacity_range(&mut self.commands[cmd_start..], computed.opacity);
         }
 
         *cursor_y = box_top + box_h + mb;
@@ -1492,8 +1469,13 @@ impl<'a> Layouter<'a> {
         }
         let mut current = self.doc.get(node_id).and_then(|n| n.parent);
         while let Some(id) = current {
-            let extra = self.extra.get(id);
-            if extra.position.is_positioned() {
+            let positioned = self
+                .doc
+                .get(id)
+                .and_then(|n| n.computed())
+                .map(|c| c.position.is_positioned())
+                .unwrap_or(false);
+            if positioned {
                 if let Some((_, cb)) = self.positioned_boxes.iter().rev().find(|(n, _)| *n == id) {
                     return cb.clone();
                 }
@@ -1520,7 +1502,6 @@ impl<'a> Layouter<'a> {
         let pending = std::mem::take(&mut self.deferred_out_of_flow);
         let mut layers: Vec<(i32, usize, usize, usize, usize, usize, usize)> = Vec::new();
         for item in pending {
-            let extra = self.extra.get(item.node_id);
             let Some(node) = self.doc.get(item.node_id) else {
                 continue;
             };
@@ -1529,7 +1510,7 @@ impl<'a> Layouter<'a> {
             };
             let tag = tag.clone();
             let computed = computed.clone();
-            let cb = self.containing_block_for(item.node_id, extra.position == Position::Fixed);
+            let cb = self.containing_block_for(item.node_id, computed.position == Position::Fixed);
             let cmd_start = self.commands.len();
             let hit_start = self.hits.len();
             let box_start = self.boxes.len();
@@ -1537,7 +1518,7 @@ impl<'a> Layouter<'a> {
             let mut y = cb.y;
             let specified_w = resolve_used_width(&computed, cb.w);
             let avail = specified_w.unwrap_or(cb.w).max(GLYPH_WIDTH as i32);
-            self.painting_fixed = extra.position == Position::Fixed;
+            self.painting_fixed = computed.position == Position::Fixed;
             self.layout_block(item.node_id, &tag, &computed, cb.x, cb.w.max(avail), &mut y, &style);
             self.painting_fixed = false;
 
@@ -1550,14 +1531,14 @@ impl<'a> Layouter<'a> {
             if let Some(b) = placed {
                 let mut nx = b.x;
                 let mut ny = b.y;
-                if let Some(left) = extra.left {
+                if let Some(left) = computed.left {
                     nx = cb.x + left.resolve(cb.w);
-                } else if let Some(right) = extra.right {
+                } else if let Some(right) = computed.right {
                     nx = cb.x + cb.w - right.resolve(cb.w) - b.width;
                 }
-                if let Some(top) = extra.top {
+                if let Some(top) = computed.top {
                     ny = cb.y + top.resolve(cb.h);
-                } else if let Some(bottom) = extra.bottom {
+                } else if let Some(bottom) = computed.bottom {
                     ny = cb.y + cb.h - bottom.resolve(cb.h) - b.height;
                 }
                 let dx = nx - b.x;
@@ -1575,7 +1556,7 @@ impl<'a> Layouter<'a> {
                     );
                 }
             }
-            let z = extra.z_index.unwrap_or(0);
+            let z = computed.z_index.unwrap_or(0);
             layers.push((
                 z,
                 cmd_start,
@@ -1972,6 +1953,8 @@ impl<'a> Layouter<'a> {
                     align_self: AlignSelf::Auto,
                     width: None,
                     height: None,
+                    order: 0,
+                    source_index: 0,
                 });
             }
             pending.clear();
@@ -2002,11 +1985,17 @@ impl<'a> Layouter<'a> {
                         align_self: computed.align_self,
                         width: computed.width,
                         height: computed.height,
+                        order: computed.order,
+                        source_index: 0,
                     });
                 }
             }
         }
         flush_text(&mut items, &mut pending_text, inherited);
+        for (idx, item) in items.iter_mut().enumerate() {
+            item.source_index = idx;
+        }
+        items.sort_by_key(|item| (item.order, item.source_index));
         items
     }
 
@@ -2456,6 +2445,8 @@ struct FlexItem {
     align_self: AlignSelf,
     width: Option<f32>,
     height: Option<f32>,
+    order: i32,
+    source_index: usize,
 }
 
 struct MeasuredFlexItem {
@@ -2703,8 +2694,7 @@ pub fn layout_document_with_images(
 ) -> LayoutResult {
     let vw = viewport_width.max(1);
     let vh = viewport_height.max(1);
-    let extra = resolve_extra_styles(doc);
-    let mut layouter = Layouter::new(doc, images, extra, vw as i32, vh as i32);
+    let mut layouter = Layouter::new(doc, images, vw as i32, vh as i32);
     layouter.layout_root(vw as i32);
 
     let sticky_layers = layouter.sticky_pending.clone();
@@ -2714,7 +2704,12 @@ pub fn layout_document_with_images(
         .enumerate()
         .filter_map(|(i, _)| {
             let id = NodeId(i);
-            if layouter.extra.get(id).position == Position::Fixed {
+            if doc
+                .get(id)
+                .and_then(|n| n.computed())
+                .map(|c| c.position == Position::Fixed)
+                .unwrap_or(false)
+            {
                 Some(id)
             } else {
                 None

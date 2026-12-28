@@ -664,6 +664,8 @@ fn extract_node(ctx: &mut ExtractCtx<'_>, id: NodeId) {
                         computed.display,
                         Display::Block
                             | Display::Flex
+                            | Display::Grid
+                            | Display::InlineGrid
                             | Display::ListItem
                             | Display::Table
                             | Display::InlineTable

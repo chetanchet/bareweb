@@ -1,7 +1,6 @@
 //! Minimal CPU-only layout engine, RGBA8 software framebuffer with built-in
 //! 8x16 ASCII bitmap font, hit-testing, and zero-dependency PNG/PPM encoders.
 
-pub mod extra_css;
 pub mod font;
 pub mod framebuffer;
 mod grid;
@@ -33,8 +32,16 @@ mod tests {
     }
 
     fn parse_and_style_viewport(html: &str, viewport_w: f32) -> bareweb_dom::Document {
+        parse_and_style_sheets(html, &[], viewport_w)
+    }
+
+    fn parse_and_style_sheets(
+        html: &str,
+        sheets: &[&str],
+        viewport_w: f32,
+    ) -> bareweb_dom::Document {
         let mut doc = parse_html(html);
-        bareweb_dom::apply_styles_for_viewport(&mut doc, &[], viewport_w);
+        bareweb_dom::apply_styles_for_viewport(&mut doc, sheets, viewport_w);
         doc
     }
 
@@ -1296,5 +1303,149 @@ line2</pre>
         assert_eq!(a.y, b.y);
         assert_eq!(b.y, c.y);
         assert!(b.x > a.x && c.x > b.x, "style-tag grid should place cards in columns: a={:?} b={:?} c={:?}", a, b, c);
+    }
+
+    #[test]
+    fn external_stylesheet_grid_gap_box_sizing_and_visuals() {
+        let html = r#"
+            <div id="g" class="grid">
+              <div id="a" class="card">A</div>
+              <div id="b" class="card">B</div>
+            </div>
+            <div id="box" class="sized">Box</div>
+            <div id="pill" class="pill"></div>
+            <div id="fade" class="fade"></div>
+        "#;
+        let css = r#"
+            .grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 10px; width: 210px; }
+            .card { height: 20px; background: #eef; }
+            .sized { box-sizing: border-box; width: 100px; padding: 10px; height: 20px; background: #ccc; }
+            .pill { width: 40px; height: 40px; background: #ff0000; border-radius: 50%; }
+            .fade { width: 30px; height: 20px; background: #0000ff; opacity: 0.5; }
+        "#;
+        let doc = parse_and_style_sheets(html, &[css], 1024.0);
+        let layout = layout_document(&doc, 400, 240);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        assert_eq!(a.y, b.y, "external grid should place items on one row");
+        assert!(b.x >= a.x + a.width + 8, "external column-gap should separate tracks: a={:?} b={:?}", a, b);
+
+        let sized = box_by_id(&doc, &layout, "box");
+        assert!(
+            (sized.width - 100).abs() <= 2,
+            "external box-sizing:border-box should include padding, got {}",
+            sized.width
+        );
+
+        let pill = box_by_id(&doc, &layout, "pill");
+        let fade = box_by_id(&doc, &layout, "fade");
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let corner = fb.get_pixel(pill.x, pill.y).expect("corner");
+        let center = fb
+            .get_pixel(pill.x + pill.width / 2, pill.y + pill.height / 2)
+            .expect("center");
+        assert!(center.r > 180 && center.g < 80, "circle center should stay red, got {:?}", center);
+        assert!(
+            corner.r > 200 && corner.g > 200 && corner.b > 200,
+            "external border-radius should leave the corner unfilled, got {:?}",
+            corner
+        );
+        let faded = fb.get_pixel(fade.x + 4, fade.y + 4).expect("fade");
+        assert!(
+            faded.b > 200 && faded.r > 80 && faded.r < 180,
+            "external opacity should blend blue over white, got {:?}",
+            faded
+        );
+    }
+
+    #[test]
+    fn external_media_flex_order_swaps_columns() {
+        let html = r#"
+            <div class="row">
+              <div id="side" class="order-md-2" style="width:80px; height:20px;">Side</div>
+              <div id="main" class="order-md-1" style="width:120px; height:20px;">Main</div>
+            </div>
+        "#;
+        let css = r#"
+            .row { display: flex; width: 300px; }
+            @media (min-width: 768px) {
+              .order-md-1 { order: 1; }
+              .order-md-2 { order: 2; }
+            }
+        "#;
+        let desktop = parse_and_style_sheets(html, &[css], 1280.0);
+        let layout = layout_document(&desktop, 1280, 240);
+        let side = box_by_id(&desktop, &layout, "side");
+        let main = box_by_id(&desktop, &layout, "main");
+        assert!(
+            main.x < side.x,
+            "order-md-1 should place main before sidebar on desktop: main={:?} side={:?}",
+            main,
+            side
+        );
+
+        let mobile = parse_and_style_sheets(html, &[css], 500.0);
+        let mobile_layout = layout_document(&mobile, 500, 240);
+        let side_m = box_by_id(&mobile, &mobile_layout, "side");
+        let main_m = box_by_id(&mobile, &mobile_layout, "main");
+        assert!(
+            side_m.x < main_m.x,
+            "without the min-width order rules, source order should keep sidebar first: side={:?} main={:?}",
+            side_m,
+            main_m
+        );
+    }
+
+    #[test]
+    fn external_stylesheet_absolute_fixed_and_z_index() {
+        let html = r#"
+            <div id="base" class="base">Base</div>
+            <div id="low" class="low"></div>
+            <div id="high" class="high"></div>
+        "#;
+        let css = r#"
+            .base { width: 80px; height: 40px; background: #00aa00; }
+            .low { position: absolute; top: 12px; left: 12px; width: 50px; height: 30px; background: #0000ff; z-index: 1; }
+            .high { position: fixed; top: 16px; left: 16px; width: 40px; height: 24px; background: #ff0000; z-index: 5; }
+        "#;
+        let doc = parse_and_style_sheets(html, &[css], 1024.0);
+        let layout = layout_document(&doc, 200, 120);
+        let high = box_by_id(&doc, &layout, "high");
+        assert!(high.y <= 20, "external position:fixed should sit near the viewport top, got {:?}", high);
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let px = fb.get_pixel(high.x + 4, high.y + 4).expect("pixel");
+        assert!(
+            px.r > 180 && px.g < 80 && px.b < 80,
+            "external z-index overlay should paint red on top, got {:?}",
+            px
+        );
+    }
+
+    #[test]
+    fn grid_items_honor_css_order() {
+        let html = r#"
+            <style>
+              .grid { display: grid; grid-template-columns: 1fr 1fr; width: 200px; }
+              #second { order: -1; height: 16px; }
+              #first { order: 0; height: 16px; }
+            </style>
+            <div class="grid">
+              <div id="first">First</div>
+              <div id="second">Second</div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let first = box_by_id(&doc, &layout, "first");
+        let second = box_by_id(&doc, &layout, "second");
+        assert!(
+            second.x < first.x,
+            "negative order should place the second source item first: first={:?} second={:?}",
+            first,
+            second
+        );
+        assert_eq!(first.y, second.y);
     }
 }

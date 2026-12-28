@@ -39,6 +39,8 @@ pub enum Display {
     None,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
     ListItem,
     Table,
     InlineTable,
@@ -82,6 +84,8 @@ impl Display {
             Self::None => "none",
             Self::Flex => "flex",
             Self::InlineFlex => "inline-flex",
+            Self::Grid => "grid",
+            Self::InlineGrid => "inline-grid",
             Self::ListItem => "list-item",
             Self::Table => "table",
             Self::InlineTable => "inline-table",
@@ -101,12 +105,110 @@ impl Display {
             Self::Block
                 | Self::Flex
                 | Self::InlineFlex
+                | Self::Grid
+                | Self::InlineGrid
                 | Self::ListItem
                 | Self::Table
                 | Self::InlineTable
                 | Self::TableCaption
         ) || self.is_table_internal()
     }
+
+    pub fn is_grid(self) -> bool {
+        matches!(self, Self::Grid | Self::InlineGrid)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self::Static
+    }
+}
+
+impl Position {
+    pub fn is_positioned(self) -> bool {
+        !matches!(self, Self::Static)
+    }
+
+    pub fn is_out_of_flow(self) -> bool {
+        matches!(self, Self::Absolute | Self::Fixed)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BoxSizing {
+    ContentBox,
+    BorderBox,
+}
+
+impl Default for BoxSizing {
+    fn default() -> Self {
+        Self::ContentBox
+    }
+}
+
+/// Specified CSS length used by offsets, radii, and similar properties.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum CssLen {
+    Px(f32),
+    Pct(f32),
+}
+
+impl CssLen {
+    pub fn resolve(self, containing: i32) -> i32 {
+        match self {
+            Self::Px(v) => v.round() as i32,
+            Self::Pct(p) => ((containing.max(0) as f32) * p / 100.0).round() as i32,
+        }
+    }
+
+    pub fn resolve_f32(self, containing: f32) -> f32 {
+        match self {
+            Self::Px(v) => v,
+            Self::Pct(p) => containing * p / 100.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackSize {
+    Px(f32),
+    Pct(f32),
+    Fr(f32),
+    Auto,
+    MinMax { min: Box<TrackSize>, max: Box<TrackSize> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackRepeat {
+    Count(u32),
+    AutoFill,
+    AutoFit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackPiece {
+    Size(TrackSize),
+    Repeat {
+        kind: TrackRepeat,
+        tracks: Vec<TrackSize>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridColumn {
+    pub start: Option<i32>,
+    pub end: Option<i32>,
+    pub span: Option<u32>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -306,6 +408,19 @@ pub struct ComputedStyle {
     pub clip_hidden: bool,
     /// Used border width in CSS pixels (tables/cells and presentational `border=`).
     pub border_width: f32,
+    pub grid_template_columns: Vec<TrackPiece>,
+    pub grid_column: GridColumn,
+    pub box_sizing: BoxSizing,
+    pub position: Position,
+    pub top: Option<CssLen>,
+    pub right: Option<CssLen>,
+    pub bottom: Option<CssLen>,
+    pub left: Option<CssLen>,
+    pub z_index: Option<i32>,
+    pub opacity: f32,
+    pub border_radius: CssLen,
+    /// Flex/grid item `order` (default 0). Lower values are laid out first.
+    pub order: i32,
 }
 
 impl Default for ComputedStyle {
@@ -352,6 +467,18 @@ impl Default for ComputedStyle {
             overflow_hidden: false,
             clip_hidden: false,
             border_width: 0.0,
+            grid_template_columns: Vec::new(),
+            grid_column: GridColumn::default(),
+            box_sizing: BoxSizing::ContentBox,
+            position: Position::Static,
+            top: None,
+            right: None,
+            bottom: None,
+            left: None,
+            z_index: None,
+            opacity: 1.0,
+            border_radius: CssLen::Px(0.0),
+            order: 0,
         }
     }
 }
@@ -1095,6 +1222,20 @@ struct WinnerMap {
     clip_path: Option<(Priority, String)>,
     border_width: Option<(Priority, String)>,
     border: Option<(Priority, String)>,
+    grid_template_columns: Option<(Priority, String)>,
+    grid_column: Option<(Priority, String)>,
+    grid_column_start: Option<(Priority, String)>,
+    grid_column_end: Option<(Priority, String)>,
+    box_sizing: Option<(Priority, String)>,
+    position: Option<(Priority, String)>,
+    top: Option<(Priority, String)>,
+    right: Option<(Priority, String)>,
+    bottom: Option<(Priority, String)>,
+    left: Option<(Priority, String)>,
+    z_index: Option<(Priority, String)>,
+    opacity: Option<(Priority, String)>,
+    border_radius: Option<(Priority, String)>,
+    order: Option<(Priority, String)>,
 }
 
 impl WinnerMap {
@@ -1189,6 +1330,20 @@ impl WinnerMap {
             "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
                 Self::set(&mut self.border, prio, v)
             }
+            "grid-template-columns" => Self::set(&mut self.grid_template_columns, prio, v),
+            "grid-column" => Self::set(&mut self.grid_column, prio, v),
+            "grid-column-start" => Self::set(&mut self.grid_column_start, prio, v),
+            "grid-column-end" => Self::set(&mut self.grid_column_end, prio, v),
+            "box-sizing" => Self::set(&mut self.box_sizing, prio, v),
+            "position" => Self::set(&mut self.position, prio, v),
+            "top" => Self::set(&mut self.top, prio, v),
+            "right" => Self::set(&mut self.right, prio, v),
+            "bottom" => Self::set(&mut self.bottom, prio, v),
+            "left" => Self::set(&mut self.left, prio, v),
+            "z-index" => Self::set(&mut self.z_index, prio, v),
+            "opacity" => Self::set(&mut self.opacity, prio, v),
+            "border-radius" => Self::set(&mut self.border_radius, prio, v),
+            "order" => Self::set(&mut self.order, prio, v),
             "flex-flow" => {
                 for token in v.split_ascii_whitespace() {
                     let t = token.to_ascii_lowercase();
@@ -1531,10 +1686,12 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
 
     if let Some((_, val)) = &w.display {
         match val.trim().to_ascii_lowercase().as_str() {
-            "block" | "flow-root" | "grid" => style.display = Display::Block,
+            "block" | "flow-root" => style.display = Display::Block,
             "inline" => style.display = Display::Inline,
             "inline-block" => style.display = Display::InlineBlock,
             "inline-flex" => style.display = Display::InlineFlex,
+            "grid" => style.display = Display::Grid,
+            "inline-grid" => style.display = Display::InlineGrid,
             "none" => style.display = Display::None,
             "flex" => style.display = Display::Flex,
             "list-item" => style.display = Display::ListItem,
@@ -1822,6 +1979,76 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             style.border_width = px;
         }
     }
+    if let Some((_, v)) = &w.grid_template_columns {
+        style.grid_template_columns = parse_track_list(v);
+    }
+    if let Some((_, v)) = &w.grid_column {
+        style.grid_column = parse_grid_column(v);
+    }
+    if let Some((_, v)) = &w.grid_column_start {
+        style.grid_column.start = parse_grid_line(v);
+    }
+    if let Some((_, v)) = &w.grid_column_end {
+        if let Some(span) = parse_span(v) {
+            style.grid_column.span = Some(span);
+        } else {
+            style.grid_column.end = parse_grid_line(v);
+        }
+    }
+    if let Some((_, v)) = &w.box_sizing {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "border-box" => style.box_sizing = BoxSizing::BorderBox,
+            "content-box" => style.box_sizing = BoxSizing::ContentBox,
+            _ => {}
+        }
+    }
+    if let Some((_, v)) = &w.position {
+        style.position = match v.trim().to_ascii_lowercase().as_str() {
+            "relative" => Position::Relative,
+            "absolute" => Position::Absolute,
+            "fixed" => Position::Fixed,
+            "sticky" => Position::Sticky,
+            "static" => Position::Static,
+            _ => style.position,
+        };
+    }
+    if let Some((_, v)) = &w.top {
+        style.top = parse_css_len(v, elem_fs);
+    }
+    if let Some((_, v)) = &w.right {
+        style.right = parse_css_len(v, elem_fs);
+    }
+    if let Some((_, v)) = &w.bottom {
+        style.bottom = parse_css_len(v, elem_fs);
+    }
+    if let Some((_, v)) = &w.left {
+        style.left = parse_css_len(v, elem_fs);
+    }
+    if let Some((_, v)) = &w.z_index {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("auto") {
+            style.z_index = None;
+        } else {
+            style.z_index = t.parse::<i32>().ok();
+        }
+    }
+    if let Some((_, v)) = &w.opacity {
+        if let Ok(n) = v.trim().parse::<f32>() {
+            if n.is_finite() {
+                style.opacity = n.clamp(0.0, 1.0);
+            }
+        }
+    }
+    if let Some((_, v)) = &w.border_radius {
+        if let Some(len) = parse_css_len(v.split_ascii_whitespace().next().unwrap_or(v), elem_fs) {
+            style.border_radius = len;
+        }
+    }
+    if let Some((_, v)) = &w.order {
+        if let Ok(n) = v.trim().parse::<i32>() {
+            style.order = n;
+        }
+    }
 }
 
 fn apply_specified_size(
@@ -1920,6 +2147,151 @@ fn clip_path_hides(raw: &str) -> bool {
     };
     let first = inner.split_whitespace().next().unwrap_or("");
     parse_percent(first).map(|p| p >= 50.0).unwrap_or(false)
+}
+
+fn parse_css_len(raw: &str, elem_fs: f32) -> Option<CssLen> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "auto" || s.is_empty() {
+        return None;
+    }
+    if let Some(pct) = parse_percent(&s) {
+        return Some(CssLen::Pct(pct));
+    }
+    parse_length(&s, elem_fs, 16.0, 800.0).map(CssLen::Px)
+}
+
+pub fn parse_track_list(raw: &str) -> Vec<TrackPiece> {
+    let mut pieces = Vec::new();
+    for token in split_tracks(raw) {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if let Some(inner) = lower.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+            if let Some((count_raw, tracks_raw)) = inner.split_once(',') {
+                let kind = match count_raw.trim() {
+                    "auto-fill" => TrackRepeat::AutoFill,
+                    "auto-fit" => TrackRepeat::AutoFit,
+                    n => TrackRepeat::Count(n.parse::<u32>().unwrap_or(1).max(1)),
+                };
+                let tracks: Vec<TrackSize> = split_tracks(tracks_raw)
+                    .into_iter()
+                    .filter_map(|p| parse_track_size(&p))
+                    .collect();
+                if !tracks.is_empty() {
+                    pieces.push(TrackPiece::Repeat { kind, tracks });
+                }
+            }
+            continue;
+        }
+        if let Some(size) = parse_track_size(t) {
+            pieces.push(TrackPiece::Size(size));
+        }
+    }
+    pieces
+}
+
+fn parse_track_size(raw: &str) -> Option<TrackSize> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "auto" {
+        return Some(TrackSize::Auto);
+    }
+    if let Some(inner) = s.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
+        let mut parts = split_tracks(inner);
+        if parts.len() >= 2 {
+            let min = parse_track_size(&parts.remove(0))?;
+            let max = parse_track_size(&parts.remove(0))?;
+            return Some(TrackSize::MinMax {
+                min: Box::new(min),
+                max: Box::new(max),
+            });
+        }
+        return None;
+    }
+    if let Some(num) = s.strip_suffix("fr") {
+        return num.trim().parse::<f32>().ok().map(TrackSize::Fr);
+    }
+    if let Some(num) = s.strip_suffix('%') {
+        return num.trim().parse::<f32>().ok().map(TrackSize::Pct);
+    }
+    if let Some(num) = s.strip_suffix("px") {
+        return num.trim().parse::<f32>().ok().map(TrackSize::Px);
+    }
+    s.parse::<f32>().ok().map(TrackSize::Px)
+}
+
+fn split_tracks(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            ',' if depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_grid_column(raw: &str) -> GridColumn {
+    let s = raw.trim();
+    let mut col = GridColumn::default();
+    if let Some((a, b)) = s.split_once('/') {
+        let left = a.trim();
+        let right = b.trim();
+        if let Some(span) = parse_span(left) {
+            col.span = Some(span);
+        } else {
+            col.start = parse_grid_line(left);
+        }
+        if let Some(span) = parse_span(right) {
+            col.span = Some(span);
+        } else {
+            col.end = parse_grid_line(right);
+        }
+        return col;
+    }
+    if let Some(span) = parse_span(s) {
+        col.span = Some(span);
+        return col;
+    }
+    col.start = parse_grid_line(s);
+    col
+}
+
+fn parse_span(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    let rest = s.strip_prefix("span")?.trim();
+    rest.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+fn parse_grid_line(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("auto") || s.is_empty() {
+        return None;
+    }
+    s.parse::<i32>().ok()
 }
 
 fn parse_percent(val: &str) -> Option<f32> {
@@ -2671,5 +3043,161 @@ mod tests {
             doc.get(bordered).unwrap().computed().unwrap().border_width,
             1.0
         );
+    }
+
+    #[test]
+    fn parse_fr_repeat_and_minmax_tracks() {
+        let pieces = parse_track_list("80px 1fr 20% auto");
+        assert_eq!(pieces.len(), 4);
+        let pieces = parse_track_list("repeat(3, 1fr)");
+        match &pieces[0] {
+            TrackPiece::Repeat {
+                kind: TrackRepeat::Count(3),
+                tracks,
+            } => assert_eq!(tracks, &vec![TrackSize::Fr(1.0)]),
+            other => panic!("unexpected {other:?}"),
+        }
+        let pieces = parse_track_list("repeat(auto-fill, minmax(120px, 1fr))");
+        match &pieces[0] {
+            TrackPiece::Repeat {
+                kind: TrackRepeat::AutoFill,
+                tracks,
+            } => match &tracks[0] {
+                TrackSize::MinMax { min, max } => {
+                    assert_eq!(**min, TrackSize::Px(120.0));
+                    assert_eq!(**max, TrackSize::Fr(1.0));
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_grid_column_span_and_lines() {
+        let span = parse_grid_column("span 2");
+        assert_eq!(span.span, Some(2));
+        let lines = parse_grid_column("1 / 3");
+        assert_eq!(lines.start, Some(1));
+        assert_eq!(lines.end, Some(3));
+    }
+
+    #[test]
+    fn external_stylesheet_grid_order_position_and_visual_props() {
+        let mut doc = parse_html(
+            r#"<html><head></head><body>
+                <div id="grid" class="layout">
+                  <div id="late" class="item">Late</div>
+                  <div id="early" class="item">Early</div>
+                </div>
+                <div id="abs" class="overlay">Abs</div>
+                <div id="box" class="card">Card</div>
+            </body></html>"#,
+        );
+        apply_styles_for_viewport(
+            &mut doc,
+            &[r#"
+                .layout { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+                .item { order: 2; }
+                #early { order: 1; }
+                .overlay { position: absolute; top: 8px; left: 16px; z-index: 4; }
+                .card { box-sizing: border-box; border-radius: 8px; opacity: 0.4; }
+            "#],
+            1280.0,
+        );
+
+        let grid = doc.get(doc.query_selector("#grid").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(grid.display, Display::Grid);
+        assert_eq!(grid.grid_template_columns.len(), 2);
+        assert_eq!(grid.row_gap, 12.0);
+        assert_eq!(grid.column_gap, 12.0);
+
+        let early = doc.get(doc.query_selector("#early").unwrap()).unwrap().computed().unwrap();
+        let late = doc.get(doc.query_selector("#late").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(early.order, 1);
+        assert_eq!(late.order, 2);
+
+        let abs = doc.get(doc.query_selector("#abs").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(abs.position, Position::Absolute);
+        assert_eq!(abs.top, Some(CssLen::Px(8.0)));
+        assert_eq!(abs.left, Some(CssLen::Px(16.0)));
+        assert_eq!(abs.z_index, Some(4));
+
+        let card = doc.get(doc.query_selector("#box").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(card.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(card.border_radius, CssLen::Px(8.0));
+        assert!((card.opacity - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn media_min_width_and_important_apply_from_external_css() {
+        let mut desktop = parse_html(
+            r#"<html><body>
+                <div id="cols" class="row">
+                  <div id="side" class="order-md-2">Side</div>
+                  <div id="main" class="order-md-1">Main</div>
+                </div>
+                <div id="fixed" class="pin">Pin</div>
+            </body></html>"#,
+        );
+        let css = r#"
+            .row { display: flex; }
+            .order-md-1 { order: 0; }
+            .order-md-2 { order: 0; }
+            .pin { position: static; z-index: 1; }
+            @media (min-width: 768px) {
+              .row { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+              .order-md-1 { order: 1; }
+              .order-md-2 { order: 2; }
+              .pin { position: fixed !important; z-index: 9; top: 0; }
+            }
+            .pin { position: relative; }
+        "#;
+        apply_styles_for_viewport(&mut desktop, &[css], 1280.0);
+        let row = desktop.get(desktop.query_selector("#cols").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(row.display, Display::Grid);
+        assert_eq!(row.column_gap, 16.0);
+        assert_eq!(
+            desktop.get(desktop.query_selector("#main").unwrap()).unwrap().computed().unwrap().order,
+            1
+        );
+        assert_eq!(
+            desktop.get(desktop.query_selector("#side").unwrap()).unwrap().computed().unwrap().order,
+            2
+        );
+        let pin = desktop.get(desktop.query_selector("#fixed").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(pin.position, Position::Fixed);
+        assert_eq!(pin.z_index, Some(9));
+
+        let mut mobile = parse_html(
+            r#"<html><body>
+                <div id="cols" class="row"></div>
+                <div id="main" class="order-md-1"></div>
+            </body></html>"#,
+        );
+        apply_styles_for_viewport(&mut mobile, &[css], 500.0);
+        let row = mobile.get(mobile.query_selector("#cols").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(row.display, Display::Flex);
+        assert_eq!(
+            mobile.get(mobile.query_selector("#main").unwrap()).unwrap().computed().unwrap().order,
+            0
+        );
+    }
+
+    #[test]
+    fn stylesheet_specificity_beats_source_order_for_grid_and_order() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                .cell { order: 5; }
+                #hero { order: 1; display: grid; grid-template-columns: 40px 80px; }
+            </style></head><body>
+                <div id="hero" class="cell">Hero</div>
+            </body></html>"#,
+        );
+        apply_styles(&mut doc, &["#hero { order: 3; }"]);
+        let hero = doc.get(doc.query_selector("#hero").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(hero.order, 1, "<style> #id should beat earlier external #id");
+        assert_eq!(hero.display, Display::Grid);
+        assert_eq!(hero.grid_template_columns.len(), 2);
     }
 }
