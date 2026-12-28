@@ -11,6 +11,49 @@ fn main() {
     println!("cargo:rustc-link-lib=fontconfig");
     println!("cargo:rustc-link-lib=png");
     println!("cargo:rustc-link-lib=jpeg");
+    if webp_available() {
+        println!("cargo:rustc-cfg=have_webp");
+        println!("cargo:rustc-link-lib=webp");
+    }
+}
+
+fn webp_available() -> bool {
+    println!("cargo:rerun-if-env-changed=BAREWEB_DISABLE_WEBP");
+    if std::env::var("BAREWEB_DISABLE_WEBP").ok().as_deref() == Some("1") {
+        return false;
+    }
+    let header_ok = [
+        "/usr/include/webp/decode.h",
+        "/usr/include/webp/decode.h",
+        "/usr/local/include/webp/decode.h",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).exists());
+    if !header_ok {
+        // Still try the compiler: some distros install headers under multiarch paths.
+    }
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|_| ".".into());
+    let probe = format!("{}/webp_probe.c", out_dir);
+    let obj = format!("{}/webp_probe.o", out_dir);
+    if std::fs::write(&probe, "#include <webp/decode.h>\nint main(void){return 0;}\n").is_err() {
+        return false;
+    }
+    let compiled = std::process::Command::new(&cc)
+        .args(["-c", &probe, "-o", &obj])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !compiled {
+        return false;
+    }
+    // Confirm the linker can find libwebp without failing the real build.
+    let bin = format!("{}/webp_probe", out_dir);
+    std::process::Command::new(&cc)
+        .args([&obj, "-o", &bin, "-lwebp"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn cc_compile() {
@@ -29,6 +72,9 @@ fn cc_compile() {
         "-Werror",
         "-I/usr/include/freetype2",
     ]);
+    if webp_available() {
+        cmd.arg("-DBW_HAVE_WEBP");
+    }
     if let Ok(extra) = std::env::var("CFLAGS") {
         for flag in extra.split_whitespace() {
             cmd.arg(flag);

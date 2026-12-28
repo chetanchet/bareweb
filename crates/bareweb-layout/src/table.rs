@@ -558,6 +558,8 @@ impl<'a> Layouter<'a> {
             match cmd {
                 RenderCommand::FillRect { x: cx, y: cy, w: cw, h: ch, .. }
                 | RenderCommand::StrokeRect { x: cx, y: cy, w: cw, h: ch, .. }
+                | RenderCommand::FillRoundRect { x: cx, y: cy, w: cw, h: ch, .. }
+                | RenderCommand::StrokeRoundRect { x: cx, y: cy, w: cw, h: ch, .. }
                 | RenderCommand::BlitImage { x: cx, y: cy, w: cw, h: ch, .. } => {
                     // Skip the cell background (full cell width at the cell origin).
                     if *cx == x && *cy == y && *cw == w {

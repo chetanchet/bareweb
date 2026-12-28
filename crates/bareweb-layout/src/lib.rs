@@ -1,11 +1,14 @@
 //! Minimal CPU-only layout engine, RGBA8 software framebuffer with built-in
 //! 8x16 ASCII bitmap font, hit-testing, and zero-dependency PNG/PPM encoders.
 
+pub mod extra_css;
 pub mod font;
 pub mod framebuffer;
+mod grid;
 pub mod image;
 pub mod layout;
 pub mod metrics;
+mod svg;
 mod table;
 #[cfg(feature = "visual")]
 pub mod visual;
@@ -15,7 +18,7 @@ pub use framebuffer::{draw_chrome_bar, Framebuffer, CHROME_BAR_HEIGHT};
 pub use image::{decode_image_bytes, DecodedImage, ImageStore};
 pub use layout::{
     layout_document, layout_document_with_images, render_layout, DisplayList, HitRegion, LayoutBox,
-    LayoutResult, RenderCommand,
+    LayoutResult, RenderCommand, StickyLayer,
 };
 
 #[cfg(test)]
@@ -657,6 +660,31 @@ line2</pre>
         assert!(!texts.contains("[img:"), "successful decode should skip the alt placeholder");
     }
 
+    #[cfg(feature = "visual")]
+    #[test]
+    fn visual_webp_decode_is_optional_and_never_breaks_build() {
+        // Minimal 1x1 lossy WebP (red pixel). Decoding succeeds only when libwebp
+        // was available at build time; otherwise the decoder returns None.
+        let webp: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0x18, 0x00, 0x00, 0x00, 0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00,
+            0x01, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa4, 0x00, 0x03, 0x70, 0x00, 0xfe, 0xfb, 0x94,
+            0x00, 0x00,
+        ];
+        match decode_image_bytes(webp) {
+            Some(img) => {
+                assert_eq!((img.width, img.height), (1, 1));
+                assert!(img.rgba.len() >= 4);
+            }
+            None => {
+                assert!(
+                    !crate::visual::webp_available(),
+                    "valid WebP bytes should decode when libwebp is linked"
+                );
+            }
+        }
+    }
+
     #[test]
     fn table_cells_in_a_row_align_horizontally() {
         let html = r#"
@@ -1048,5 +1076,225 @@ line2</pre>
             sidebar.x + sidebar.width + primary.width <= 1280 + 16,
             "two columns should fit the 1280px viewport"
         );
+    }
+
+    #[test]
+    fn css_grid_fr_repeat_and_gap() {
+        let html = r#"
+            <div id="g" style="display:grid; grid-template-columns: 1fr 1fr; column-gap:10px; row-gap:8px; width:210px;">
+              <div id="a" style="height:20px; background:#f00;"></div>
+              <div id="b" style="height:20px; background:#0f0;"></div>
+              <div id="c" style="height:20px; background:#00f;"></div>
+            </div>
+            <div id="r" style="display:grid; grid-template-columns: repeat(3, 40px); column-gap:6px; width:200px;">
+              <div id="r1" style="height:12px;"></div>
+              <div id="r2" style="height:12px;"></div>
+              <div id="r3" style="height:12px;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 240);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        let c = box_by_id(&doc, &layout, "c");
+        assert_eq!(a.y, b.y, "first grid row should share a top edge");
+        assert!(b.x >= a.x + a.width + 8, "column-gap should separate fr tracks: a={:?} b={:?}", a, b);
+        assert!(c.y >= a.y + a.height + 6, "third item should wrap to the next row: c={:?} a={:?}", c, a);
+        assert_eq!(c.x, a.x);
+        assert!(
+            (a.width as i32 - b.width as i32).abs() <= 2,
+            "1fr 1fr should split leftover space evenly: a={} b={}",
+            a.width,
+            b.width
+        );
+
+        let r1 = box_by_id(&doc, &layout, "r1");
+        let r2 = box_by_id(&doc, &layout, "r2");
+        let r3 = box_by_id(&doc, &layout, "r3");
+        assert_eq!(r1.y, r2.y);
+        assert_eq!(r2.y, r3.y);
+        assert!((r1.width - 40).abs() <= 2, "repeat(3, 40px) width, got {}", r1.width);
+        assert_eq!(r2.x, r1.x + r1.width + 6);
+        assert_eq!(r3.x, r2.x + r2.width + 6);
+    }
+
+    #[test]
+    fn css_grid_span_and_minmax_autofill() {
+        let html = r#"
+            <div id="g" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(60px, 1fr)); column-gap:8px; width:200px;">
+              <div id="wide" style="grid-column: span 2; height:16px; background:#333;"></div>
+              <div id="n" style="height:16px;"></div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let wide = box_by_id(&doc, &layout, "wide");
+        let n = box_by_id(&doc, &layout, "n");
+        assert!(
+            wide.width >= 120,
+            "span 2 should cover two minmax tracks, got {}",
+            wide.width
+        );
+        assert!(n.y >= wide.y, "following item should occupy remaining grid space");
+    }
+
+    #[test]
+    fn position_absolute_does_not_shift_siblings_and_respects_containing_block() {
+        let html = r#"
+            <div id="before" style="height:18px;">Before</div>
+            <div id="cb" style="position:relative; width:200px; height:80px; background:#eee;">
+              <div id="abs" style="position:absolute; top:10px; left:20px; width:40px; height:16px; background:#f00;">Abs</div>
+              <div id="flow" style="height:18px;">Flow</div>
+            </div>
+            <div id="after" style="height:18px;">After</div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 240);
+        let before = box_by_id(&doc, &layout, "before");
+        let flow = box_by_id(&doc, &layout, "flow");
+        let after = box_by_id(&doc, &layout, "after");
+        let abs = box_by_id(&doc, &layout, "abs");
+        let cb = box_by_id(&doc, &layout, "cb");
+        assert!(flow.y >= before.y + before.height - 2, "in-flow sibling should stay in normal flow");
+        assert!(after.y >= flow.y, "following block should not be displaced by absolute child");
+        assert!(
+            (abs.x - (cb.x + 20)).abs() <= 2,
+            "absolute left should be relative to the positioned ancestor: abs={:?} cb={:?}",
+            abs,
+            cb
+        );
+        assert!(
+            (abs.y - (cb.y + 10)).abs() <= 2,
+            "absolute top should be relative to the positioned ancestor: abs={:?} cb={:?}",
+            abs,
+            cb
+        );
+    }
+
+    #[test]
+    fn position_fixed_and_z_index_paints_overlay_on_top() {
+        let html = r#"
+            <div id="base" style="width:80px; height:40px; background:#00aa00;">Base</div>
+            <div id="low" style="position:absolute; top:12px; left:12px; width:50px; height:30px; background:#0000ff; z-index:1;"></div>
+            <div id="high" style="position:fixed; top:16px; left:16px; width:40px; height:24px; background:#ff0000; z-index:5;"></div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 200, 120);
+        let high = box_by_id(&doc, &layout, "high");
+        assert!(high.y <= 20, "fixed element should sit near the viewport top, got {:?}", high);
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let px = fb.get_pixel(high.x + 4, high.y + 4).expect("pixel");
+        assert!(
+            px.r > 180 && px.g < 80 && px.b < 80,
+            "higher z-index overlay should paint red on top, got {:?}",
+            px
+        );
+    }
+
+    #[test]
+    fn box_sizing_border_box_vs_content_box() {
+        let html = r#"
+            <div id="content" style="box-sizing:content-box; width:100px; padding:10px; height:20px; background:#ccc;"></div>
+            <div id="border" style="box-sizing:border-box; width:100px; padding:10px; height:20px; background:#ccc;"></div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 400, 200);
+        let content = box_by_id(&doc, &layout, "content");
+        let border = box_by_id(&doc, &layout, "border");
+        assert!(
+            (content.width - 120).abs() <= 2,
+            "content-box width should add padding, got {}",
+            content.width
+        );
+        assert!(
+            (border.width - 100).abs() <= 2,
+            "border-box width should include padding, got {}",
+            border.width
+        );
+        assert!(content.width > border.width);
+    }
+
+    #[test]
+    fn border_radius_and_opacity_affect_raster() {
+        let html = r#"
+            <div id="pill" style="width:40px; height:40px; background:#ff0000; border-radius:50%;"></div>
+            <div id="fade" style="width:30px; height:20px; background:#0000ff; opacity:0.5;"></div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 200, 160);
+        let pill = box_by_id(&doc, &layout, "pill");
+        let fade = box_by_id(&doc, &layout, "fade");
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let corner = fb.get_pixel(pill.x, pill.y).expect("corner");
+        let center = fb
+            .get_pixel(pill.x + pill.width / 2, pill.y + pill.height / 2)
+            .expect("center");
+        assert!(
+            center.r > 180 && center.g < 80,
+            "circle center should stay red, got {:?}",
+            center
+        );
+        assert!(
+            corner.r > 200 && corner.g > 200 && corner.b > 200,
+            "50% radius should leave the corner unfilled, got {:?}",
+            corner
+        );
+        let faded = fb.get_pixel(fade.x + 4, fade.y + 4).expect("fade");
+        assert!(
+            faded.b > 200 && faded.r > 80 && faded.r < 180 && faded.g > 80 && faded.g < 180,
+            "opacity 0.5 blue over white should blend toward gray-blue, got {:?}",
+            faded
+        );
+    }
+
+    #[test]
+    fn inline_svg_rasterizes_shapes_instead_of_empty_box() {
+        let html = r##"
+            <svg id="icon" width="24" height="24" viewBox="0 0 24 24">
+              <rect x="0" y="0" width="24" height="24" fill="#1122ee"/>
+              <circle cx="12" cy="12" r="6" fill="#ffffff"/>
+              <path d="M 2 2 L 8 2 L 8 8 Z" fill="#ff0000"/>
+            </svg>
+        "##;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 200, 120);
+        assert!(
+            layout.commands.iter().any(|c| matches!(c, RenderCommand::BlitImage { w, h, .. } if *w == 24 && *h == 24)),
+            "inline SVG should emit a blit, commands={:?}",
+            layout.commands
+        );
+        let bg = Color { r: 255, g: 255, b: 255, a: 255 };
+        let fb = render_layout(&layout, 0, bg);
+        let blue = fb.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80);
+        let white_center = fb.pixels.chunks_exact(4).any(|p| p[0] > 240 && p[1] > 240 && p[2] > 240);
+        assert!(blue, "SVG fill should rasterize blue pixels");
+        assert!(white_center, "SVG circle should paint a light center");
+        let texts: String = text_commands(&layout).into_iter().map(|t| t.2).collect();
+        assert!(!texts.contains("[img:"), "inline SVG should not fall back to a placeholder");
+    }
+
+    #[test]
+    fn style_tag_grid_rules_place_items_in_columns() {
+        let html = r#"
+            <style>
+              .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; column-gap: 10px; }
+              .card { height: 40px; background: #eef; }
+            </style>
+            <div class="grid">
+              <div class="card" id="a">A</div>
+              <div class="card" id="b">B</div>
+              <div class="card" id="c">C</div>
+            </div>
+        "#;
+        let doc = parse_and_style(html);
+        let layout = layout_document(&doc, 800, 400);
+        let a = box_by_id(&doc, &layout, "a");
+        let b = box_by_id(&doc, &layout, "b");
+        let c = box_by_id(&doc, &layout, "c");
+        assert_eq!(a.y, b.y);
+        assert_eq!(b.y, c.y);
+        assert!(b.x > a.x && c.x > b.x, "style-tag grid should place cards in columns: a={:?} b={:?} c={:?}", a, b, c);
     }
 }
