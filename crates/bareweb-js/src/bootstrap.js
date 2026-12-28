@@ -8,6 +8,9 @@
     const timers = new Map(); // id -> { fn, args, interval }
     let activeElementId = -1;
     let lastDispatchError = null;
+    let locationOverride = null;
+    const mutationObservers = [];
+    let mutationNotifyScheduled = false;
 
     function recordDispatchError(err) {
         const message = err && err.message ? String(err.message) : String(err);
@@ -104,6 +107,18 @@
             super(type, init);
             const opts = init && typeof init === "object" ? init : {};
             this.detail = opts.detail !== undefined ? opts.detail : null;
+        }
+        initCustomEvent(type, bubbles, cancelable, detail) {
+            this.initEvent(type, bubbles, cancelable);
+            this.detail = detail !== undefined ? detail : null;
+        }
+    }
+
+    class PopStateEvent extends Event {
+        constructor(type, init) {
+            super(type, init);
+            const opts = init && typeof init === "object" ? init : {};
+            this.state = opts.state !== undefined ? opts.state : null;
         }
     }
 
@@ -316,8 +331,10 @@
             return raw.split(/\s+/).filter((c) => c.length > 0);
         }
         function writeClasses(arr) {
+            const oldValue = host.getAttr(id, "class");
             if (arr.length === 0) host.removeAttr(id, "class");
             else host.setAttr(id, "class", arr.join(" "));
+            notifyAttributeMutation(id, "class", oldValue);
         }
         return {
             get length() {
@@ -327,7 +344,9 @@
                 return host.getAttr(id, "class") || "";
             },
             set value(v) {
+                const oldValue = host.getAttr(id, "class");
                 host.setAttr(id, "class", String(v));
+                notifyAttributeMutation(id, "class", oldValue);
             },
             add(...tokens) {
                 const arr = readClasses();
@@ -370,34 +389,73 @@
                 return true;
             },
             item(i) {
-                return readClasses()[i] || null;
+                const idx = Number(i);
+                if (!Number.isFinite(idx) || idx < 0) return null;
+                const arr = readClasses();
+                return idx < arr.length ? arr[idx] : null;
             },
             toString() {
                 return host.getAttr(id, "class") || "";
             },
+            [Symbol.iterator]() {
+                return readClasses()[Symbol.iterator]();
+            },
         };
+    }
+
+    function datasetAttrName(prop) {
+        return "data-" + camelToKebab(prop);
+    }
+
+    function listDatasetKeys(id) {
+        const keys = [];
+        const raw = host.getAttrNames(id);
+        if (Array.isArray(raw)) {
+            for (let i = 0; i < raw.length; i++) {
+                const name = String(raw[i] || "");
+                if (name.indexOf("data-") === 0 && name.length > 5) {
+                    keys.push(kebabToCamel(name.slice(5)));
+                }
+            }
+        }
+        return keys;
     }
 
     function createDatasetProxy(id) {
         return new Proxy(Object.create(null), {
             get(_, prop) {
+                if (prop === Symbol.iterator) return undefined;
                 if (typeof prop !== "string") return undefined;
-                const val = host.getAttr(id, "data-" + camelToKebab(prop));
+                const val = host.getAttr(id, datasetAttrName(prop));
                 return val === null ? undefined : val;
             },
             set(_, prop, value) {
                 if (typeof prop !== "string") return false;
-                host.setAttr(id, "data-" + camelToKebab(prop), String(value));
+                const attr = datasetAttrName(prop);
+                const oldValue = host.getAttr(id, attr);
+                host.setAttr(id, attr, String(value));
+                notifyAttributeMutation(id, attr, oldValue);
                 return true;
             },
             deleteProperty(_, prop) {
                 if (typeof prop !== "string") return false;
-                host.removeAttr(id, "data-" + camelToKebab(prop));
+                const attr = datasetAttrName(prop);
+                const oldValue = host.getAttr(id, attr);
+                host.removeAttr(id, attr);
+                notifyAttributeMutation(id, attr, oldValue);
                 return true;
             },
             has(_, prop) {
                 if (typeof prop !== "string") return false;
-                return host.hasAttr(id, "data-" + camelToKebab(prop));
+                return host.hasAttr(id, datasetAttrName(prop));
+            },
+            ownKeys() {
+                return listDatasetKeys(id);
+            },
+            getOwnPropertyDescriptor(_, prop) {
+                if (typeof prop !== "string") return undefined;
+                if (!host.hasAttr(id, datasetAttrName(prop))) return undefined;
+                return { configurable: true, enumerable: true, writable: true, value: host.getAttr(id, datasetAttrName(prop)) };
             },
         });
     }
@@ -442,6 +500,128 @@
         return out;
     }
 
+    function nodeListFromIds(ids) {
+        return wrapNodeList(ids);
+    }
+
+    function scheduleMutationNotify() {
+        if (mutationNotifyScheduled) return;
+        mutationNotifyScheduled = true;
+        queueMicrotaskFn(() => {
+            mutationNotifyScheduled = false;
+            deliverMutationRecords();
+        });
+    }
+
+    function observerWants(observer, targetId, type, attrName) {
+        for (let i = 0; i < observer._targets.length; i++) {
+            const watch = observer._targets[i];
+            const opts = watch.options;
+            if (type === "childList" && !opts.childList) continue;
+            if (type === "attributes" && !opts.attributes) continue;
+            if (type === "characterData" && !opts.characterData) continue;
+            if (type === "attributes" && opts.attributeFilter && attrName) {
+                if (opts.attributeFilter.indexOf(String(attrName).toLowerCase()) < 0) continue;
+            }
+            if (watch.id === targetId) return opts;
+            if (opts.subtree && host.contains(watch.id, targetId)) return opts;
+        }
+        return null;
+    }
+
+    function queueMutationRecord(record) {
+        if (mutationObservers.length === 0) return;
+        const targetId = record._targetId;
+        for (let i = 0; i < mutationObservers.length; i++) {
+            const observer = mutationObservers[i];
+            const opts = observerWants(observer, targetId, record.type, record.attributeName);
+            if (!opts) continue;
+            const copy = {
+                type: record.type,
+                target: record.target,
+                addedNodes: record.addedNodes,
+                removedNodes: record.removedNodes,
+                previousSibling: record.previousSibling,
+                nextSibling: record.nextSibling,
+                attributeName: record.attributeName,
+                attributeNamespace: null,
+                oldValue: null,
+            };
+            if (record.type === "attributes" && opts.attributeOldValue) copy.oldValue = record.oldValue;
+            if (record.type === "characterData" && opts.characterDataOldValue) copy.oldValue = record.oldValue;
+            observer._records.push(copy);
+        }
+        scheduleMutationNotify();
+    }
+
+    function deliverMutationRecords() {
+        const snapshot = mutationObservers.slice();
+        for (let i = 0; i < snapshot.length; i++) {
+            const observer = snapshot[i];
+            if (!observer._records.length) continue;
+            const records = observer.takeRecords();
+            try {
+                observer._callback(records, observer);
+            } catch (err) {
+                recordDispatchError(err);
+            }
+        }
+    }
+
+    function notifyChildListMutation(parentId, addedIds, removedIds, prevId, nextId) {
+        if (parentId < 0) return;
+        queueMutationRecord({
+            type: "childList",
+            _targetId: parentId,
+            target: wrapNode(parentId),
+            addedNodes: nodeListFromIds(addedIds || []),
+            removedNodes: nodeListFromIds(removedIds || []),
+            previousSibling: prevId > 0 ? wrapNode(prevId) : null,
+            nextSibling: nextId > 0 ? wrapNode(nextId) : null,
+            attributeName: null,
+            oldValue: null,
+        });
+    }
+
+    function notifyAttributeMutation(targetId, name, oldValue) {
+        if (targetId <= 0) return;
+        queueMutationRecord({
+            type: "attributes",
+            _targetId: targetId,
+            target: wrapNode(targetId),
+            addedNodes: nodeListFromIds([]),
+            removedNodes: nodeListFromIds([]),
+            previousSibling: null,
+            nextSibling: null,
+            attributeName: String(name).toLowerCase(),
+            oldValue: oldValue === undefined ? null : oldValue,
+        });
+    }
+
+    function notifyCharacterDataMutation(targetId, oldValue) {
+        if (targetId < 0) return;
+        queueMutationRecord({
+            type: "characterData",
+            _targetId: targetId,
+            target: wrapNode(targetId),
+            addedNodes: nodeListFromIds([]),
+            removedNodes: nodeListFromIds([]),
+            previousSibling: null,
+            nextSibling: null,
+            attributeName: null,
+            oldValue: oldValue === undefined ? null : oldValue,
+        });
+    }
+
+    function makeDomRect(x, y, w, h) {
+        const rect = {
+            x: x, y: y, width: w, height: h,
+            top: y, left: x, right: x + w, bottom: y + h,
+        };
+        rect.toJSON = function () { return rect; };
+        return rect;
+    }
+
     class NodeBase {
         constructor(id) {
             nodeIds.set(this, id);
@@ -474,7 +654,12 @@
             return kids.length > 0 ? wrapNode(kids[kids.length - 1]) : null;
         }
         remove() {
-            host.removeNode(getNodeId(this));
+            const id = getNodeId(this);
+            const parentId = host.parentNode(id);
+            const prevId = host.prevSibling(id);
+            const nextId = host.nextSibling(id);
+            host.removeNode(id);
+            if (parentId >= 0) notifyChildListMutation(parentId, [], [id], prevId, nextId);
         }
         cloneNode(deep) {
             const nid = host.cloneNode(getNodeId(this), !!deep);
@@ -500,11 +685,16 @@
         get nodeType() { return 3; }
         get nodeName() { return "#text"; }
         get data() { return host.getText(getNodeId(this)); }
-        set data(v) { host.setText(getNodeId(this), String(v)); }
+        set data(v) {
+            const id = getNodeId(this);
+            const oldValue = host.getText(id);
+            host.setText(id, String(v));
+            notifyCharacterDataMutation(id, oldValue);
+        }
         get nodeValue() { return host.getText(getNodeId(this)); }
-        set nodeValue(v) { host.setText(getNodeId(this), String(v)); }
+        set nodeValue(v) { this.data = v; }
         get textContent() { return host.getText(getNodeId(this)); }
-        set textContent(v) { host.setText(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        set textContent(v) { this.data = v === null || v === undefined ? "" : String(v); }
     }
 
     class CommentNode extends NodeBase {
@@ -526,9 +716,19 @@
         get tagName() { return (host.tagName(getNodeId(this)) || "").toUpperCase(); }
         get nodeName() { return this.tagName; }
         get id() { return host.getAttr(getNodeId(this), "id") || ""; }
-        set id(v) { host.setAttr(getNodeId(this), "id", String(v)); }
+        set id(v) {
+            const nid = getNodeId(this);
+            const oldValue = host.getAttr(nid, "id");
+            host.setAttr(nid, "id", String(v));
+            notifyAttributeMutation(nid, "id", oldValue);
+        }
         get className() { return host.getAttr(getNodeId(this), "class") || ""; }
-        set className(v) { host.setAttr(getNodeId(this), "class", String(v)); }
+        set className(v) {
+            const nid = getNodeId(this);
+            const oldValue = host.getAttr(nid, "class");
+            host.setAttr(nid, "class", String(v));
+            notifyAttributeMutation(nid, "class", oldValue);
+        }
         get value() {
             const val = host.getAttr(getNodeId(this), "value");
             return val === null ? "" : val;
@@ -561,14 +761,38 @@
         get title() { return host.getAttr(getNodeId(this), "title") || ""; }
         set title(v) { host.setAttr(getNodeId(this), "title", String(v)); }
         get textContent() { return host.getText(getNodeId(this)); }
-        set textContent(v) { host.setText(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        set textContent(v) {
+            const nid = getNodeId(this);
+            const removed = host.childNodes(nid);
+            host.setText(nid, v === null || v === undefined ? "" : String(v));
+            const added = host.childNodes(nid);
+            notifyChildListMutation(nid, added, removed, -1, -1);
+        }
         get innerText() { return host.getText(getNodeId(this)); }
-        set innerText(v) { host.setText(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        set innerText(v) { this.textContent = v; }
         get innerHTML() { return host.getInnerHtml(getNodeId(this)); }
-        set innerHTML(v) { host.setInnerHtml(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        set innerHTML(v) {
+            const nid = getNodeId(this);
+            const removed = host.childNodes(nid);
+            host.setInnerHtml(nid, v === null || v === undefined ? "" : String(v));
+            const added = host.childNodes(nid);
+            notifyChildListMutation(nid, added, removed, -1, -1);
+        }
         getAttribute(name) { return host.getAttr(getNodeId(this), String(name)); }
-        setAttribute(name, val) { host.setAttr(getNodeId(this), String(name), String(val)); }
-        removeAttribute(name) { host.removeAttr(getNodeId(this), String(name)); }
+        setAttribute(name, val) {
+            const nid = getNodeId(this);
+            const attr = String(name);
+            const oldValue = host.getAttr(nid, attr);
+            host.setAttr(nid, attr, String(val));
+            notifyAttributeMutation(nid, attr, oldValue);
+        }
+        removeAttribute(name) {
+            const nid = getNodeId(this);
+            const attr = String(name);
+            const oldValue = host.getAttr(nid, attr);
+            host.removeAttr(nid, attr);
+            notifyAttributeMutation(nid, attr, oldValue);
+        }
         hasAttribute(name) { return host.hasAttr(getNodeId(this), String(name)); }
         toggleAttribute(name, force) {
             const n = String(name);
@@ -627,25 +851,44 @@
         appendChild(child) {
             const cid = getNodeId(child);
             if (cid < 0) return child;
-            host.appendChild(getNodeId(this), cid);
+            const pid = getNodeId(this);
+            const prevId = host.childNodes(pid);
+            const prev = prevId.length > 0 ? prevId[prevId.length - 1] : -1;
+            host.appendChild(pid, cid);
+            notifyChildListMutation(pid, [cid], [], prev, -1);
             return child;
         }
         removeChild(child) {
             const cid = getNodeId(child);
             if (cid < 0) return child;
-            host.removeChild(getNodeId(this), cid);
+            const pid = getNodeId(this);
+            const prevId = host.prevSibling(cid);
+            const nextId = host.nextSibling(cid);
+            host.removeChild(pid, cid);
+            notifyChildListMutation(pid, [], [cid], prevId, nextId);
             return child;
         }
         insertBefore(newChild, refChild) {
             const nid = getNodeId(newChild);
             const rid = refChild ? getNodeId(refChild) : -1;
-            if (nid >= 0) host.insertBefore(getNodeId(this), nid, rid);
+            const pid = getNodeId(this);
+            if (nid >= 0) {
+                const prevId = rid >= 0 ? host.prevSibling(rid) : (host.childNodes(pid).slice(-1)[0] || -1);
+                host.insertBefore(pid, nid, rid);
+                notifyChildListMutation(pid, [nid], [], prevId, rid);
+            }
             return newChild;
         }
         replaceChild(newChild, oldChild) {
             const nid = getNodeId(newChild);
             const oid = getNodeId(oldChild);
-            if (nid >= 0 && oid >= 0) host.replaceChild(getNodeId(this), nid, oid);
+            const pid = getNodeId(this);
+            if (nid >= 0 && oid >= 0) {
+                const prevId = host.prevSibling(oid);
+                const nextId = host.nextSibling(oid);
+                host.replaceChild(pid, nid, oid);
+                notifyChildListMutation(pid, [nid], [oid], prevId, nextId);
+            }
             return oldChild;
         }
         append(...nodes) {
@@ -726,6 +969,12 @@
         get shadowRoot() {
             return wrapNode(host.shadowRoot(getNodeId(this)));
         }
+        getBoundingClientRect() {
+            return makeDomRect(0, 0, 0, 0);
+        }
+        getClientRects() {
+            return [this.getBoundingClientRect()];
+        }
     }
 
     class ShadowRoot extends NodeBase {
@@ -737,9 +986,19 @@
             return pid > 0 ? wrapNode(pid) : null;
         }
         get innerHTML() { return host.getInnerHtml(getNodeId(this)); }
-        set innerHTML(v) { host.setInnerHtml(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        set innerHTML(v) {
+            const nid = getNodeId(this);
+            const removed = host.childNodes(nid);
+            host.setInnerHtml(nid, v === null || v === undefined ? "" : String(v));
+            notifyChildListMutation(nid, host.childNodes(nid), removed, -1, -1);
+        }
         get textContent() { return host.getText(getNodeId(this)); }
-        set textContent(v) { host.setText(getNodeId(this), v === null || v === undefined ? "" : String(v)); }
+        set textContent(v) {
+            const nid = getNodeId(this);
+            const removed = host.childNodes(nid);
+            host.setText(nid, v === null || v === undefined ? "" : String(v));
+            notifyChildListMutation(nid, host.childNodes(nid), removed, -1, -1);
+        }
         get children() {
             return wrapNodeList(host.elementChildren(getNodeId(this)));
         }
@@ -754,20 +1013,26 @@
         appendChild(child) {
             const cid = getNodeId(child);
             if (cid < 0) return child;
-            host.appendChild(getNodeId(this), cid);
+            const pid = getNodeId(this);
+            host.appendChild(pid, cid);
+            notifyChildListMutation(pid, [cid], [], -1, -1);
             return child;
         }
         removeChild(child) {
             const cid = getNodeId(child);
             if (cid < 0) return child;
-            host.removeChild(getNodeId(this), cid);
+            const pid = getNodeId(this);
+            host.removeChild(pid, cid);
+            notifyChildListMutation(pid, [], [cid], -1, -1);
             return child;
         }
         append(...nodes) {
             for (let i = 0; i < nodes.length; i++) {
                 const n = nodes[i];
                 if (typeof n === "string") {
-                    host.appendChild(getNodeId(this), host.createText(n));
+                    const tid = host.createText(n);
+                    host.appendChild(getNodeId(this), tid);
+                    notifyChildListMutation(getNodeId(this), [tid], [], -1, -1);
                 } else {
                     this.appendChild(n);
                 }
@@ -791,6 +1056,7 @@
 
     // --- Location ---
     function getLocParts() {
+        if (locationOverride) return locationOverride;
         try {
             return JSON.parse(host.getLocationJson());
         } catch (_) {
@@ -798,19 +1064,62 @@
         }
     }
 
+    function applyLocationHref(href) {
+        try {
+            const raw = host.parseUrlJson(String(href), getLocParts().href || "");
+            const p = JSON.parse(raw);
+            if (p.error) {
+                locationOverride = {
+                    href: String(href),
+                    protocol: "",
+                    host: "",
+                    hostname: "",
+                    port: "",
+                    pathname: "/",
+                    search: "",
+                    hash: "",
+                    origin: "null",
+                };
+                return;
+            }
+            locationOverride = p;
+        } catch (_) {
+            locationOverride = getLocParts();
+            locationOverride.href = String(href);
+        }
+    }
+
     const locationObj = {
         get href() { return getLocParts().href; },
+        set href(v) { applyLocationHref(v); },
         get protocol() { return getLocParts().protocol; },
         get host() { return getLocParts().host; },
         get hostname() { return getLocParts().hostname; },
         get port() { return getLocParts().port; },
         get pathname() { return getLocParts().pathname; },
+        set pathname(v) {
+            const cur = getLocParts();
+            const path = String(v || "/");
+            applyLocationHref((cur.origin && cur.origin !== "null" ? cur.origin : "") + (path.startsWith("/") ? path : "/" + path) + (cur.search || "") + (cur.hash || ""));
+        },
         get search() { return getLocParts().search; },
+        set search(v) {
+            const cur = getLocParts();
+            let s = String(v || "");
+            if (s && s[0] !== "?") s = "?" + s;
+            applyLocationHref((cur.href || "").split("#")[0].split("?")[0] + s + (cur.hash || ""));
+        },
         get hash() { return getLocParts().hash; },
+        set hash(v) {
+            const cur = getLocParts();
+            let h = String(v || "");
+            if (h && h[0] !== "#") h = "#" + h;
+            applyLocationHref((cur.href || "").split("#")[0] + h);
+        },
         get origin() { return getLocParts().origin; },
         toString() { return getLocParts().href; },
-        assign() {},
-        replace() {},
+        assign(url) { applyLocationHref(url); },
+        replace(url) { applyLocationHref(url); },
         reload() {},
     };
 
@@ -925,29 +1234,83 @@
     };
 
     // --- History ---
+    function currentHistoryUrl() {
+        return getLocParts().href || "";
+    }
+
+    function resolveHistoryUrl(url) {
+        if (url === undefined || url === null || url === "") return currentHistoryUrl();
+        try {
+            const raw = host.parseUrlJson(String(url), currentHistoryUrl());
+            const p = JSON.parse(raw);
+            if (p.error) {
+                const err = new Error("Failed to construct URL for history: " + p.error);
+                err.name = "SecurityError";
+                throw err;
+            }
+            const current = getLocParts();
+            if (current.origin && current.origin !== "null" && p.origin && p.origin !== current.origin) {
+                const err = new Error("history URL must be same-origin");
+                err.name = "SecurityError";
+                throw err;
+            }
+            return p.href;
+        } catch (err) {
+            if (err && err.name === "SecurityError") throw err;
+            return String(url);
+        }
+    }
+
+    function firePopState() {
+        const ev = new PopStateEvent("popstate", { state: historyObj.state, bubbles: false, cancelable: false });
+        dispatchOnKey(-1, ev);
+    }
+
     const historyEntries = [{ state: null, url: "" }];
     let historyIdx = 0;
+    let historySeeded = false;
+
+    function seedHistory() {
+        if (historySeeded) return;
+        historySeeded = true;
+        historyEntries[0] = { state: null, url: currentHistoryUrl() };
+    }
+
     const historyObj = {
-        get length() { return historyEntries.length; },
-        get state() { return historyEntries[historyIdx] ? historyEntries[historyIdx].state : null; },
+        get length() { seedHistory(); return historyEntries.length; },
+        get state() { seedHistory(); return historyEntries[historyIdx] ? historyEntries[historyIdx].state : null; },
+        get scrollRestoration() { return "auto"; },
+        set scrollRestoration(_) {},
         pushState(state, _title, url) {
+            seedHistory();
+            const href = resolveHistoryUrl(url);
             historyEntries.splice(historyIdx + 1);
-            historyEntries.push({ state: state === undefined ? null : state, url: url ? String(url) : "" });
+            historyEntries.push({ state: state === undefined ? null : state, url: href });
             historyIdx = historyEntries.length - 1;
+            applyLocationHref(href);
         },
         replaceState(state, _title, url) {
-            historyEntries[historyIdx] = { state: state === undefined ? null : state, url: url ? String(url) : "" };
+            seedHistory();
+            const href = url === undefined || url === null || url === "" ? currentHistoryUrl() : resolveHistoryUrl(url);
+            historyEntries[historyIdx] = { state: state === undefined ? null : state, url: href };
+            applyLocationHref(href);
         },
         back() {
-            if (historyIdx > 0) historyIdx--;
+            this.go(-1);
         },
         forward() {
-            if (historyIdx < historyEntries.length - 1) historyIdx++;
+            this.go(1);
         },
         go(delta) {
+            seedHistory();
             const d = Number(delta) || 0;
+            if (d === 0) return;
             const next = Math.max(0, Math.min(historyEntries.length - 1, historyIdx + d));
+            if (next === historyIdx) return;
             historyIdx = next;
+            const entry = historyEntries[historyIdx];
+            if (entry && entry.url) applyLocationHref(entry.url);
+            firePopState();
         },
     };
 
@@ -1056,6 +1419,44 @@
         if (typeof fn !== "function") throw new TypeError("queueMicrotask expects a function");
         Promise.resolve().then(fn);
     }
+
+    function requestAnimationFrameFn(cb) {
+        if (typeof cb !== "function") throw new TypeError("requestAnimationFrame expects a function");
+        const id = host.setTimer(0, false);
+        if (id > 0) {
+            timers.set(id, {
+                fn: function () { cb(performanceNow()); },
+                args: [],
+                interval: false,
+            });
+        }
+        return id;
+    }
+
+    function cancelAnimationFrameFn(id) {
+        clearTimerFn(id);
+    }
+
+    function performanceNow() {
+        try {
+            return Number(host.performanceNow()) || 0;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    const performanceObj = {
+        now: performanceNow,
+        timeOrigin: Date.now(),
+        timing: {},
+        getEntries() { return []; },
+        getEntriesByType() { return []; },
+        getEntriesByName() { return []; },
+        mark() {},
+        measure() {},
+        clearMarks() {},
+        clearMeasures() {},
+    };
 
     // --- XMLHttpRequest routed through the same host fetch path as fetch() ---
     function XMLHttpRequest() {
@@ -1357,9 +1758,26 @@
     }
 
     // --- URLSearchParams / URL ---
+    function formEncode(value) {
+        return encodeURIComponent(String(value)).replace(/%20/g, "+").replace(/[!'()~]/g, (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
+    }
+
+    function formDecode(value) {
+        try {
+            return decodeURIComponent(String(value).replace(/\+/g, " "));
+        } catch (_) {
+            return String(value).replace(/\+/g, " ");
+        }
+    }
+
     class URLSearchParams {
         constructor(init) {
             this._pairs = [];
+            this._url = null;
+            this._updatingUrl = false;
+            if (init === undefined || init === null) {
+                return;
+            }
             if (typeof init === "string") {
                 const s = init.startsWith("?") ? init.slice(1) : init;
                 if (s) {
@@ -1367,21 +1785,36 @@
                     for (let i = 0; i < parts.length; i++) {
                         if (!parts[i]) continue;
                         const eq = parts[i].indexOf("=");
-                        const k = decodeURIComponent((eq >= 0 ? parts[i].slice(0, eq) : parts[i]).replace(/\+/g, " "));
-                        const v = decodeURIComponent((eq >= 0 ? parts[i].slice(eq + 1) : "").replace(/\+/g, " "));
+                        const k = formDecode(eq >= 0 ? parts[i].slice(0, eq) : parts[i]);
+                        const v = formDecode(eq >= 0 ? parts[i].slice(eq + 1) : "");
                         this._pairs.push([k, v]);
                     }
                 }
-            } else if (Array.isArray(init)) {
-                for (let i = 0; i < init.length; i++) {
-                    this._pairs.push([String(init[i][0]), String(init[i][1])]);
+            } else if (typeof init[Symbol.iterator] === "function" && typeof init !== "string") {
+                for (const pair of init) {
+                    if (!pair || typeof pair[Symbol.iterator] !== "function") {
+                        throw new TypeError("Failed to construct 'URLSearchParams': parameter 1 is not a valid pair");
+                    }
+                    const items = Array.from(pair);
+                    if (items.length !== 2) {
+                        throw new TypeError("Failed to construct 'URLSearchParams': parameter 1 is not a valid pair");
+                    }
+                    this._pairs.push([String(items[0]), String(items[1])]);
                 }
-            } else if (init && typeof init === "object") {
+            } else if (typeof init === "object") {
                 const keys = Object.keys(init);
                 for (let i = 0; i < keys.length; i++) {
                     this._pairs.push([keys[i], String(init[keys[i]])]);
                 }
             }
+        }
+        _notify() {
+            if (this._url && !this._updatingUrl) {
+                this._url._syncFromSearchParams();
+            }
+        }
+        get size() {
+            return this._pairs.length;
         }
         get(k) {
             const key = String(k);
@@ -1394,8 +1827,11 @@
             const key = String(k);
             return this._pairs.filter((p) => p[0] === key).map((p) => p[1]);
         }
-        has(k) {
-            return this.get(k) !== null;
+        has(k, v) {
+            const key = String(k);
+            if (v === undefined) return this.get(key) !== null;
+            const val = String(v);
+            return this._pairs.some((p) => p[0] === key && p[1] === val);
         }
         set(k, v) {
             const key = String(k);
@@ -1413,37 +1849,352 @@
                 return true;
             });
             if (!found) this._pairs.push([key, val]);
+            this._notify();
         }
         append(k, v) {
             this._pairs.push([String(k), String(v)]);
+            this._notify();
         }
-        delete(k) {
+        delete(k, v) {
             const key = String(k);
-            this._pairs = this._pairs.filter((p) => p[0] !== key);
+            if (v === undefined) {
+                this._pairs = this._pairs.filter((p) => p[0] !== key);
+            } else {
+                const val = String(v);
+                this._pairs = this._pairs.filter((p) => !(p[0] === key && p[1] === val));
+            }
+            this._notify();
+        }
+        sort() {
+            this._pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            this._notify();
+        }
+        keys() {
+            return this._pairs.map((p) => p[0])[Symbol.iterator]();
+        }
+        values() {
+            return this._pairs.map((p) => p[1])[Symbol.iterator]();
+        }
+        entries() {
+            return this._pairs.map((p) => [p[0], p[1]])[Symbol.iterator]();
+        }
+        forEach(cb, thisArg) {
+            if (typeof cb !== "function") throw new TypeError("URLSearchParams.forEach expects a function");
+            for (let i = 0; i < this._pairs.length; i++) {
+                cb.call(thisArg, this._pairs[i][1], this._pairs[i][0], this);
+            }
         }
         toString() {
-            return this._pairs.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+            return this._pairs.map(([k, v]) => formEncode(k) + "=" + formEncode(v)).join("&");
         }
+        [Symbol.iterator]() {
+            return this.entries();
+        }
+    }
+
+    function defaultPort(protocol) {
+        if (protocol === "http:") return "80";
+        if (protocol === "https:") return "443";
+        if (protocol === "ws:") return "80";
+        if (protocol === "wss:") return "443";
+        if (protocol === "ftp:") return "21";
+        return "";
+    }
+
+    function parseUserinfo(href) {
+        const m = String(href).match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:([^/?#]*?)@)?/);
+        if (!m || !m[1]) return { username: "", password: "" };
+        const info = m[1];
+        const colon = info.indexOf(":");
+        if (colon < 0) return { username: decodeURIComponent(info), password: "" };
+        return {
+            username: decodeURIComponent(info.slice(0, colon)),
+            password: decodeURIComponent(info.slice(colon + 1)),
+        };
     }
 
     class URL {
         constructor(url, base) {
-            const raw = host.parseUrlJson(String(url), base === undefined ? "" : String(base));
+            const input = String(url);
+            const baseStr = base === undefined || base === null ? "" : String(base);
+            const raw = host.parseUrlJson(input, baseStr);
             const p = JSON.parse(raw);
             if (p.error) throw new TypeError(p.error);
-            this.href = p.href;
-            this.protocol = p.protocol;
-            this.host = p.host;
-            this.hostname = p.hostname;
-            this.port = p.port;
-            this.pathname = p.pathname;
-            this.search = p.search;
-            this.hash = p.hash;
-            this.origin = p.origin;
-            this.searchParams = new URLSearchParams(p.search);
+            this._username = "";
+            this._password = "";
+            this._applyParts(p, input, baseStr);
+            this._searchParams = new URLSearchParams(this._search);
+            this._searchParams._url = this;
         }
-        toString() {
-            return this.href;
+        _applyParts(p, input, baseStr) {
+            this._protocol = p.protocol || "";
+            this._hostname = p.hostname || "";
+            this._port = p.port || "";
+            this._pathname = p.pathname || "/";
+            this._search = p.search || "";
+            this._hash = p.hash || "";
+            this._origin = p.origin || "null";
+            const source = (input && input.indexOf("://") >= 0) ? input : (p.href || input);
+            const info = parseUserinfo(source.indexOf("://") >= 0 ? source : (baseStr || source));
+            this._username = info.username;
+            this._password = info.password;
+            this._rebuildHref();
+        }
+        _hostPort() {
+            let host = this._hostname;
+            if (host.indexOf(":") >= 0 && host[0] !== "[") host = "[" + host + "]";
+            const def = defaultPort(this._protocol);
+            if (this._port && this._port !== def) return host + ":" + this._port;
+            return host;
+        }
+        _rebuildHref() {
+            let href = this._protocol;
+            const hasAuthority = this._protocol !== "data:" && this._protocol !== "mailto:";
+            if (hasAuthority) {
+                href += "//";
+                if (this._username || this._password) {
+                    href += encodeURIComponent(this._username);
+                    if (this._password) href += ":" + encodeURIComponent(this._password);
+                    href += "@";
+                }
+                href += this._hostPort();
+            }
+            href += this._pathname || (hasAuthority ? "/" : "");
+            href += this._search || "";
+            href += this._hash || "";
+            this._href = href;
+            if (this._protocol === "http:" || this._protocol === "https:") {
+                this._origin = this._protocol + "//" + this._hostPort();
+            } else {
+                this._origin = "null";
+            }
+        }
+        _syncFromSearchParams() {
+            const q = this._searchParams.toString();
+            this._search = q ? "?" + q : "";
+            this._rebuildHref();
+        }
+        _syncSearchParamsFromSearch() {
+            this._searchParams._updatingUrl = true;
+            this._searchParams._pairs = [];
+            const s = this._search && this._search[0] === "?" ? this._search.slice(1) : (this._search || "");
+            if (s) {
+                const tmp = new URLSearchParams(s);
+                this._searchParams._pairs = tmp._pairs;
+            }
+            this._searchParams._updatingUrl = false;
+        }
+        get href() { return this._href; }
+        set href(v) {
+            const raw = host.parseUrlJson(String(v), "");
+            const p = JSON.parse(raw);
+            if (p.error) throw new TypeError(p.error);
+            this._applyParts(p, String(v), "");
+            this._syncSearchParamsFromSearch();
+        }
+        get origin() { return this._origin; }
+        get protocol() { return this._protocol; }
+        set protocol(v) {
+            let p = String(v);
+            if (p && p[p.length - 1] !== ":") p += ":";
+            this._protocol = p.toLowerCase();
+            this._rebuildHref();
+        }
+        get username() { return this._username; }
+        set username(v) { this._username = String(v); this._rebuildHref(); }
+        get password() { return this._password; }
+        set password(v) { this._password = String(v); this._rebuildHref(); }
+        get host() { return this._hostPort(); }
+        set host(v) {
+            const s = String(v);
+            if (s[0] === "[") {
+                const close = s.indexOf("]");
+                this._hostname = close >= 0 ? s.slice(1, close) : s;
+                const rest = close >= 0 ? s.slice(close + 1) : "";
+                this._port = rest[0] === ":" ? rest.slice(1) : "";
+            } else {
+                const colon = s.lastIndexOf(":");
+                if (colon >= 0 && s.indexOf(":") === colon) {
+                    this._hostname = s.slice(0, colon).toLowerCase();
+                    this._port = s.slice(colon + 1);
+                } else {
+                    this._hostname = s.toLowerCase();
+                    this._port = "";
+                }
+            }
+            this._rebuildHref();
+        }
+        get hostname() { return this._hostname; }
+        set hostname(v) { this._hostname = String(v).toLowerCase(); this._rebuildHref(); }
+        get port() { return this._port; }
+        set port(v) {
+            const s = String(v);
+            this._port = s === defaultPort(this._protocol) ? "" : s;
+            this._rebuildHref();
+        }
+        get pathname() { return this._pathname; }
+        set pathname(v) {
+            let p = String(v);
+            if (this._protocol !== "data:" && p && p[0] !== "/") p = "/" + p;
+            this._pathname = p || "/";
+            this._rebuildHref();
+        }
+        get search() { return this._search; }
+        set search(v) {
+            let s = String(v || "");
+            if (s && s[0] !== "?") s = "?" + s;
+            this._search = s === "?" ? "" : s;
+            this._rebuildHref();
+            this._syncSearchParamsFromSearch();
+        }
+        get hash() { return this._hash; }
+        set hash(v) {
+            let h = String(v || "");
+            if (h && h[0] !== "#") h = "#" + h;
+            this._hash = h === "#" ? "" : h;
+            this._rebuildHref();
+        }
+        get searchParams() { return this._searchParams; }
+        toString() { return this._href; }
+        toJSON() { return this._href; }
+    }
+
+    // --- Observers ---
+    class MutationObserver {
+        constructor(callback) {
+            if (typeof callback !== "function") throw new TypeError("MutationObserver expects a callback");
+            this._callback = callback;
+            this._records = [];
+            this._targets = [];
+        }
+        observe(target, options) {
+            const id = getNodeId(target);
+            if (id < 0) throw new TypeError("MutationObserver.observe expects a Node");
+            const opts = options && typeof options === "object" ? options : {};
+            const normalized = {
+                childList: !!opts.childList,
+                attributes: !!opts.attributes || !!opts.attributeOldValue || !!opts.attributeFilter,
+                characterData: !!opts.characterData || !!opts.characterDataOldValue,
+                subtree: !!opts.subtree,
+                attributeOldValue: !!opts.attributeOldValue,
+                characterDataOldValue: !!opts.characterDataOldValue,
+                attributeFilter: Array.isArray(opts.attributeFilter) ? opts.attributeFilter.map((n) => String(n).toLowerCase()) : null,
+            };
+            if (!normalized.childList && !normalized.attributes && !normalized.characterData) {
+                throw new TypeError("MutationObserver.observe requires childList, attributes, or characterData");
+            }
+            this.disconnectTarget(id);
+            this._targets.push({ id, options: normalized });
+            if (mutationObservers.indexOf(this) < 0) mutationObservers.push(this);
+        }
+        disconnectTarget(id) {
+            this._targets = this._targets.filter((t) => t.id !== id);
+        }
+        disconnect() {
+            this._targets = [];
+            this._records = [];
+            const idx = mutationObservers.indexOf(this);
+            if (idx >= 0) mutationObservers.splice(idx, 1);
+        }
+        takeRecords() {
+            const out = this._records;
+            this._records = [];
+            return out;
+        }
+    }
+
+    function scheduleObserverDelivery(observer, buildEntries) {
+        if (observer._pending) return;
+        observer._pending = true;
+        queueMicrotaskFn(() => {
+            observer._pending = false;
+            if (!observer._targets.length) return;
+            const entries = buildEntries();
+            observer._records = observer._records.concat(entries);
+            const delivered = observer.takeRecords();
+            try {
+                observer._callback(delivered, observer);
+            } catch (err) {
+                recordDispatchError(err);
+            }
+        });
+    }
+
+    class ResizeObserver {
+        constructor(callback) {
+            if (typeof callback !== "function") throw new TypeError("ResizeObserver expects a callback");
+            this._callback = callback;
+            this._targets = [];
+            this._records = [];
+            this._pending = false;
+        }
+        observe(target) {
+            if (!target || getNodeId(target) < 0) throw new TypeError("ResizeObserver.observe expects an Element");
+            if (this._targets.indexOf(target) < 0) this._targets.push(target);
+            scheduleObserverDelivery(this, () => this._targets.map((el) => {
+                const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : makeDomRect(0, 0, 0, 0);
+                return {
+                    target: el,
+                    contentRect: rect,
+                    borderBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+                    contentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+                    devicePixelContentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+                };
+            }));
+        }
+        unobserve(target) {
+            this._targets = this._targets.filter((t) => t !== target);
+        }
+        disconnect() {
+            this._targets = [];
+            this._records = [];
+        }
+        takeRecords() {
+            const out = this._records;
+            this._records = [];
+            return out;
+        }
+    }
+
+    class IntersectionObserver {
+        constructor(callback, options) {
+            if (typeof callback !== "function") throw new TypeError("IntersectionObserver expects a callback");
+            this._callback = callback;
+            this._targets = [];
+            this._records = [];
+            this._pending = false;
+            const opts = options && typeof options === "object" ? options : {};
+            this.root = opts.root || null;
+            this.rootMargin = opts.rootMargin ? String(opts.rootMargin) : "0px";
+            this.thresholds = Array.isArray(opts.threshold) ? opts.threshold.slice() : [opts.threshold === undefined ? 0 : Number(opts.threshold)];
+        }
+        observe(target) {
+            if (!target || getNodeId(target) < 0) throw new TypeError("IntersectionObserver.observe expects an Element");
+            if (this._targets.indexOf(target) < 0) this._targets.push(target);
+            scheduleObserverDelivery(this, () => this._targets.map((el) => {
+                const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : makeDomRect(0, 0, 0, 0);
+                return {
+                    time: performanceNow(),
+                    target: el,
+                    rootBounds: null,
+                    boundingClientRect: rect,
+                    intersectionRect: rect,
+                    isIntersecting: true,
+                    intersectionRatio: 1,
+                };
+            }));
+        }
+        unobserve(target) {
+            this._targets = this._targets.filter((t) => t !== target);
+        }
+        disconnect() {
+            this._targets = [];
+            this._records = [];
+        }
+        takeRecords() {
+            const out = this._records;
+            this._records = [];
+            return out;
         }
     }
 
@@ -1460,6 +2211,7 @@
     windowObj.console = consoleObj;
     windowObj.Event = Event;
     windowObj.CustomEvent = CustomEvent;
+    windowObj.PopStateEvent = PopStateEvent;
     windowObj.Element = Element;
     windowObj.ShadowRoot = ShadowRoot;
     windowObj.Node = NodeBase;
@@ -1469,6 +2221,9 @@
     windowObj.setInterval = setIntervalFn;
     windowObj.clearInterval = clearTimerFn;
     windowObj.queueMicrotask = queueMicrotaskFn;
+    windowObj.requestAnimationFrame = requestAnimationFrameFn;
+    windowObj.cancelAnimationFrame = cancelAnimationFrameFn;
+    windowObj.performance = performanceObj;
     windowObj.fetch = fetchFn;
     windowObj.XMLHttpRequest = XMLHttpRequest;
     windowObj.Intl = IntlObj;
@@ -1483,6 +2238,9 @@
     windowObj.atob = atobFn;
     windowObj.URL = URL;
     windowObj.URLSearchParams = URLSearchParams;
+    windowObj.MutationObserver = MutationObserver;
+    windowObj.ResizeObserver = ResizeObserver;
+    windowObj.IntersectionObserver = IntersectionObserver;
     windowObj.addEventListener = function (type, fn, options) {
         addListener(-1, String(type), fn, options);
     };

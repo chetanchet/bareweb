@@ -38,6 +38,7 @@ pub struct JsRuntime {
     session_storage: StorageStore,
     stats: JsStats,
     ready_state: String,
+    page_start: Instant,
 }
 
 impl JsRuntime {
@@ -78,6 +79,7 @@ impl JsRuntime {
                 session_storage: StorageStore::default(),
                 stats: JsStats::default(),
                 ready_state: "loading".to_string(),
+                page_start: Instant::now(),
             };
             runtime.init_context()?;
             Ok(runtime)
@@ -91,9 +93,9 @@ impl JsRuntime {
         }
         self.timers.clear();
         self.next_timer_id = 1;
-        self.session_storage.clear_all();
         self.stats = JsStats::default();
         self.ready_state = "loading".to_string();
+        self.page_start = Instant::now();
         self.init_context()
     }
 
@@ -202,6 +204,7 @@ impl JsRuntime {
                 console: &mut self.console as *mut Vec<String>,
                 local_storage: &mut self.local_storage as *mut StorageStore,
                 session_storage: &mut self.session_storage as *mut StorageStore,
+                page_start: self.page_start,
                 max_timers: self.config.max_timers,
                 max_console_entries: self.config.max_console_entries,
             },
@@ -469,6 +472,10 @@ impl JsRuntime {
         // Fire load on window
         self.ready_state = "complete".to_string();
         let _ = self.dispatch_event_key(doc, client, base_url, -1, "load", false, false);
+
+        // Fire immediately-due timers (including requestAnimationFrame) so framework
+        // render ticks run during page load without a separate wait_timers call.
+        let _ = self.flush_timers(doc, client, base_url, 0);
 
         self.stats.memory_used_bytes = self.memory_used_bytes();
         self.stats.clone()
