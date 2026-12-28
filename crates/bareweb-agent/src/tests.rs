@@ -439,6 +439,27 @@ fn http_server_enforces_loopback_and_auth() {
     assert!(nav_resp.starts_with("HTTP/1.1 200"));
     assert!(nav_resp.contains(r#""title":"Srv""#));
 
+    // Non-loopback Host header rejected (DNS rebinding guard).
+    let bad_host = raw_req(
+        &addr,
+        "GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    );
+    assert!(bad_host.starts_with("HTTP/1.1 403"), "got {bad_host}");
+
+    // Non-loopback Origin header rejected (CSRF guard).
+    let bad_origin = raw_req(
+        &addr,
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+    );
+    assert!(bad_origin.starts_with("HTTP/1.1 403"), "got {bad_origin}");
+
+    // Loopback IPv6 Host and loopback Origin allowed.
+    let good_ipv6 = raw_req(
+        &addr,
+        "GET /health HTTP/1.1\r\nHost: [::1]:8765\r\nOrigin: http://127.0.0.1:8765\r\nConnection: close\r\n\r\n",
+    );
+    assert!(good_ipv6.starts_with("HTTP/1.1 200"), "got {good_ipv6}");
+
     // Authenticated GET /snapshot works.
     let snap = raw_req(
         &addr,

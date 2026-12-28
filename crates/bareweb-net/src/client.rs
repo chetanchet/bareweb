@@ -226,6 +226,12 @@ impl HttpClient {
                         return Err(NetError::TooManyRedirects(self.policy.max_redirects));
                     }
                     let next_url = current_url.join(loc)?;
+                    if !matches!(next_url.scheme.as_str(), "http" | "https") {
+                        return Err(NetError::DisallowedScheme(format!(
+                            "redirect from '{}' to '{}' is not allowed",
+                            current_url.scheme, next_url.scheme
+                        )));
+                    }
                     if current_url.scheme == "http"
                         && next_url.scheme == "https"
                         && current_url.host == next_url.host
@@ -257,7 +263,15 @@ impl HttpClient {
                         _ => {}
                     }
 
-                    if drop_referer || !current_url.same_origin(&next_url) {
+                    let same_origin = current_url.same_origin(&next_url);
+                    if !same_origin {
+                        current_headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("proxy-authorization")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        });
+                    }
+                    if drop_referer || !same_origin {
                         referer_url = None;
                     } else {
                         referer_url = Some(current_url);

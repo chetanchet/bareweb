@@ -207,6 +207,8 @@ impl JsRuntime {
                 page_start: self.page_start,
                 max_timers: self.config.max_timers,
                 max_console_entries: self.config.max_console_entries,
+                max_scripts: self.config.max_scripts,
+                max_script_bytes: self.config.max_script_bytes,
             },
         )
     }
@@ -791,6 +793,13 @@ fn strip_url_fragment(url: &str) -> &str {
     url.split_once('#').map(|(u, _)| u).unwrap_or(url)
 }
 
+fn safe_cstring(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| {
+        let cleaned: String = s.chars().filter(|&c| c != '\0').collect();
+        CString::new(cleaned).unwrap_or_else(|_| CString::new("").unwrap())
+    })
+}
+
 fn same_origin_or_file(page_url: &str, module_url: &str) -> bool {
     let page = Url::parse(strip_url_fragment(page_url)).ok();
     let module = Url::parse(strip_url_fragment(module_url)).ok();
@@ -799,9 +808,14 @@ fn same_origin_or_file(page_url: &str, module_url: &str) -> bool {
             if p.scheme == "file" && m.scheme == "file" {
                 return true;
             }
-            p.origin() == m.origin()
+            if !matches!(p.scheme.as_str(), "http" | "https")
+                || !matches!(m.scheme.as_str(), "http" | "https")
+            {
+                return false;
+            }
+            p.same_origin(&m)
         }
-        _ => module_url.starts_with(strip_url_fragment(page_url)) || !module_url.contains("://"),
+        _ => false,
     }
 }
 
@@ -833,7 +847,7 @@ extern "C" fn module_normalize(
         } else {
             name.to_string()
         };
-        let c_res = CString::new(resolved).unwrap_or_else(|_| CString::new("").unwrap());
+        let c_res = safe_cstring(&resolved);
         bw_js_strdup(ctx, c_res.as_ptr())
     }
 }
@@ -851,18 +865,28 @@ extern "C" fn module_loader(
         };
         let ptr = bw_get_context_opaque(ctx) as *mut HostState;
         if ptr.is_null() {
-            let msg = CString::new(format!("could not load module '{}': host unavailable", name))
-                .unwrap();
+            let msg = safe_cstring(&format!(
+                "could not load module '{}': host unavailable",
+                name
+            ));
             let _ = bw_throw_reference_error(ctx, msg.as_ptr());
             return std::ptr::null_mut();
         }
         let state = &mut *ptr;
+        if (*state.stats).scripts_run >= state.max_scripts {
+            let msg = safe_cstring(&format!(
+                "blocked module import '{}': script limit ({}) reached",
+                name, state.max_scripts
+            ));
+            let _ = bw_throw_reference_error(ctx, msg.as_ptr());
+            (*state.stats).scripts_blocked += 1;
+            return std::ptr::null_mut();
+        }
         if !same_origin_or_file(&state.base_url, name) {
-            let msg = CString::new(format!(
+            let msg = safe_cstring(&format!(
                 "blocked cross-origin module import '{}'",
                 name
-            ))
-            .unwrap();
+            ));
             let _ = bw_throw_reference_error(ctx, msg.as_ptr());
             (*state.stats).scripts_blocked += 1;
             return std::ptr::null_mut();
@@ -874,14 +898,30 @@ extern "C" fn module_loader(
             Some(state.base_url.as_str())
         };
         let source = match client.fetch_subresource(name, referer) {
-            Ok(resp) => resp.text(),
+            Ok(resp) => {
+                if resp.body.len() > state.max_script_bytes {
+                    let msg = safe_cstring(&format!(
+                        "blocked module import '{}': exceeds max_script_bytes ({})",
+                        name, state.max_script_bytes
+                    ));
+                    let _ = bw_throw_reference_error(ctx, msg.as_ptr());
+                    (*state.stats).scripts_blocked += 1;
+                    return std::ptr::null_mut();
+                }
+                resp.text()
+            }
             Err(err) => {
-                let msg = CString::new(format!("could not load module '{}': {}", name, err)).unwrap();
+                let msg = safe_cstring(&format!("could not load module '{}': {}", name, err));
                 let _ = bw_throw_reference_error(ctx, msg.as_ptr());
                 return std::ptr::null_mut();
             }
         };
-        let c_name = CString::new(name).unwrap_or_else(|_| CString::new("<module>").unwrap());
+        (*state.stats).scripts_run += 1;
+        let c_name = if name.is_empty() {
+            safe_cstring("<module>")
+        } else {
+            safe_cstring(name)
+        };
         bw_compile_module(ctx, source.as_ptr().cast(), source.len(), c_name.as_ptr())
     }
 }

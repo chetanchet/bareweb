@@ -707,3 +707,74 @@ fn http11_keep_alive_reuses_connection() {
         "keep-alive should reuse the first TCP connection"
     );
 }
+
+#[test]
+fn http_redirect_to_file_or_data_is_rejected() {
+    let (base_file, h_file) = spawn_mock_server(|_| {
+        b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let mut client = HttpClient::new(PrivacyPolicy::default());
+    let err = client.get(&base_file).unwrap_err();
+    h_file.join().unwrap();
+    assert!(
+        matches!(err, NetError::DisallowedScheme(_)),
+        "expected DisallowedScheme for file:// redirect, got {err:?}"
+    );
+
+    let (base_data, h_data) = spawn_mock_server(|_| {
+        b"HTTP/1.1 302 Found\r\nLocation: data:text/html,hi\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let err = client.get(&base_data).unwrap_err();
+    h_data.join().unwrap();
+    assert!(
+        matches!(err, NetError::DisallowedScheme(_)),
+        "expected DisallowedScheme for data: redirect, got {err:?}"
+    );
+}
+
+#[test]
+fn cross_origin_redirect_strips_auth_and_cookie_headers() {
+    let (base_b, h_b) = spawn_mock_server(|req| {
+        let lower = req.to_ascii_lowercase();
+        let body = if lower.contains("authorization:")
+            || lower.contains("proxy-authorization:")
+            || lower.contains("\r\ncookie:")
+        {
+            "LEAKED"
+        } else {
+            "CLEAN"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    });
+    let base_b_clone = base_b.clone();
+    let (base_a, h_a) = spawn_mock_server(move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {base_b_clone}/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let mut client = HttpClient::new(PrivacyPolicy::default());
+    let resp = client
+        .fetch(
+            "GET",
+            &format!("{base_a}/start"),
+            &[
+                ("Authorization".to_string(), "Bearer secret".to_string()),
+                ("Proxy-Authorization".to_string(), "Basic abc".to_string()),
+                ("Cookie".to_string(), "sid=xyz".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+    h_a.join().unwrap();
+    h_b.join().unwrap();
+    assert_eq!(resp.text(), "CLEAN");
+}

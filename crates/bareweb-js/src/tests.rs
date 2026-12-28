@@ -1087,3 +1087,75 @@ fn html_error_pages_are_not_executed_as_scripts() {
         stats.last_error
     );
 }
+
+#[test]
+fn js_fetch_blocks_file_data_and_remote_loopback() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut client = make_client(true);
+    let mut doc = parse_html(
+        r#"<html><body>
+        <p id="file">pending</p>
+        <p id="data">pending</p>
+        <p id="loop">pending</p>
+        <script>
+            fetch("file:///etc/passwd").catch(e => { document.getElementById("file").textContent = "ERR:" + e.message; });
+            fetch("data:text/plain,hi").catch(e => { document.getElementById("data").textContent = "ERR:" + e.message; });
+            fetch("http://127.0.0.1:9999/secret").catch(e => { document.getElementById("loop").textContent = "ERR:" + e.message; });
+        </script></body></html>"#,
+    );
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.org/");
+    assert_eq!(stats.fetch_blocked, 3, "stats={stats:?}");
+    let text_of = |id: &str| {
+        let nid = doc.get_element_by_id_within(doc.root, id).unwrap();
+        doc.text_content(nid)
+    };
+    assert!(text_of("file").contains("disallowed fetch scheme"), "got {}", text_of("file"));
+    assert!(text_of("data").contains("disallowed fetch scheme"), "got {}", text_of("data"));
+    assert!(text_of("loop").contains("loopback"), "got {}", text_of("loop"));
+}
+
+#[test]
+fn module_loader_blocks_data_to_file_and_enforces_max_scripts() {
+    // 1. data: page cannot import file://
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut client = make_client(true);
+    let mut doc = parse_html(
+        r#"<html><body><script type="module">import "file:///etc/passwd";</script></body></html>"#,
+    );
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "data:text/html,hi");
+    assert!(stats.scripts_blocked >= 1, "expected data:->file:// module block, got {stats:?}");
+
+    // 2. max_scripts is enforced for imported ES modules.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind module test server");
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "export const v = 1;";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let mut cfg = JsConfig::default();
+    cfg.max_scripts = 1;
+    let mut rt2 = JsRuntime::new(cfg).expect("init js runtime");
+    let mut doc2 = parse_html(
+        r#"<html><body><script type="module">import "./m1.js";</script></body></html>"#,
+    );
+    let stats2 = rt2.execute_page_scripts(
+        &mut doc2,
+        &mut client,
+        &format!("http://127.0.0.1:{}/page.html", addr.port()),
+    );
+    drop(handle);
+    assert!(
+        stats2.scripts_blocked >= 1,
+        "expected imported module to be blocked once max_scripts=1 reached, got {stats2:?}"
+    );
+}

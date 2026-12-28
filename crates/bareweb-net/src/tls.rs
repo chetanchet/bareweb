@@ -7,6 +7,7 @@ use std::net::{IpAddr, TcpStream};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::unix::io::AsRawFd;
 use std::ptr;
+use std::sync::OnceLock;
 
 use crate::error::{NetError, Result};
 
@@ -96,50 +97,26 @@ extern "C" {
     fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: usize);
 }
 
-/// TLS stream wrapping a connected `TcpStream` and OpenSSL handles.
-/// Field drop order matters: `ssl` must be freed before `ctx`, and both before `_stream` closes the fd.
-pub struct TlsStream {
-    ssl: *mut SSL,
-    ctx: *mut SSL_CTX,
-    _stream: TcpStream,
-}
+/// Process-wide read-only `SSL_CTX` so we load the system trust store once instead of per handshake.
+struct SharedSslCtx(*mut SSL_CTX);
 
-// `TlsStream` owns all OpenSSL objects exclusively and never shares them across threads without `&mut`.
-unsafe impl Send for TlsStream {}
+// OpenSSL 3.x permits concurrent `SSL_new(ctx)` calls on a configured read-only `SSL_CTX`.
+unsafe impl Send for SharedSslCtx {}
+unsafe impl Sync for SharedSslCtx {}
 
-impl Drop for TlsStream {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.ssl.is_null() {
-                let _ = SSL_shutdown(self.ssl);
-                SSL_free(self.ssl);
-                self.ssl = ptr::null_mut();
-            }
-            if !self.ctx.is_null() {
-                SSL_CTX_free(self.ctx);
-                self.ctx = ptr::null_mut();
-            }
-        }
-    }
-}
-
-/// Upgrade a connected `TcpStream` to TLS with strict CA, SNI, TLS 1.2+, and hostname/IP verification.
-pub fn connect(stream: TcpStream, host: &str) -> Result<TlsStream> {
-    let c_host = CString::new(host)
-        .map_err(|_| NetError::TlsError("hostname contains NUL byte".into()))?;
-    let is_ip = host.parse::<IpAddr>().is_ok();
-
-    unsafe {
+fn shared_ssl_ctx() -> Result<*mut SSL_CTX> {
+    static CTX: OnceLock<std::result::Result<SharedSslCtx, String>> = OnceLock::new();
+    let res = CTX.get_or_init(|| unsafe {
         ERR_clear_error();
 
         let method = TLS_client_method();
         if method.is_null() {
-            return Err(NetError::TlsError(last_openssl_error("TLS_client_method")));
+            return Err(last_openssl_error("TLS_client_method"));
         }
 
         let ctx = SSL_CTX_new(method);
         if ctx.is_null() {
-            return Err(NetError::TlsError(last_openssl_error("SSL_CTX_new")));
+            return Err(last_openssl_error("SSL_CTX_new"));
         }
 
         // Enforce TLS 1.2 minimum (allows TLS 1.2 and TLS 1.3).
@@ -152,29 +129,65 @@ pub fn connect(stream: TcpStream, host: &str) -> Result<TlsStream> {
         {
             let err = last_openssl_error("SSL_CTX_set_min_proto_version");
             SSL_CTX_free(ctx);
-            return Err(NetError::TlsError(err));
+            return Err(err);
         }
 
-        // Load system trust store.
+        // Load system trust store once.
         if SSL_CTX_set_default_verify_paths(ctx) != 1 {
             let err = last_openssl_error("SSL_CTX_set_default_verify_paths");
             SSL_CTX_free(ctx);
-            return Err(NetError::TlsError(err));
+            return Err(err);
         }
 
         // Strict certificate chain verification; never disable.
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ptr::null());
+        Ok(SharedSslCtx(ctx))
+    });
+    match res {
+        Ok(shared) => Ok(shared.0),
+        Err(msg) => Err(NetError::TlsError(msg.clone())),
+    }
+}
+
+/// TLS stream wrapping a connected `TcpStream` and per-connection OpenSSL handle.
+/// Field drop order matters: `ssl` must be freed before `_stream` closes the fd.
+pub struct TlsStream {
+    ssl: *mut SSL,
+    _stream: TcpStream,
+}
+
+// `TlsStream` owns its `SSL` object exclusively and never shares it across threads without `&mut`.
+unsafe impl Send for TlsStream {}
+
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ssl.is_null() {
+                let _ = SSL_shutdown(self.ssl);
+                SSL_free(self.ssl);
+                self.ssl = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Upgrade a connected `TcpStream` to TLS with strict CA, SNI, TLS 1.2+, and hostname/IP verification.
+pub fn connect(stream: TcpStream, host: &str) -> Result<TlsStream> {
+    let c_host = CString::new(host)
+        .map_err(|_| NetError::TlsError("hostname contains NUL byte".into()))?;
+    let is_ip = host.parse::<IpAddr>().is_ok();
+    let ctx = shared_ssl_ctx()?;
+
+    unsafe {
+        ERR_clear_error();
 
         let ssl = SSL_new(ctx);
         if ssl.is_null() {
-            let err = last_openssl_error("SSL_new");
-            SSL_CTX_free(ctx);
-            return Err(NetError::TlsError(err));
+            return Err(NetError::TlsError(last_openssl_error("SSL_new")));
         }
 
         let tls = TlsStream {
             ssl,
-            ctx,
             _stream: stream,
         };
 
