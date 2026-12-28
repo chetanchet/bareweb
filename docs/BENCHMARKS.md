@@ -50,7 +50,7 @@ bareweb --headless --dump markdown --allow-http -j 4 http://127.0.0.1:8767/crawl
 # bareweb --features visual uses the same commands with the visual binary
 ```
 
-`--allow-http` is required for `bareweb` privacy mode against loopback HTTP.
+`bareweb` privacy mode already allows loopback HTTP (`allow_local_http: true`); `--allow-http` is kept above only for explicit clarity and isn't required for `127.0.0.1`.
 Compat mode enables sandboxed QuickJS, matching the JS DOM page.
 
 ## Results

@@ -462,7 +462,12 @@ pub fn run_http_server_with_options(
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let should_quit = handle_http_connection(session, &mut stream, auth_token.as_deref());
+        let should_quit = handle_http_connection(
+            session,
+            &mut stream,
+            auth_token.as_deref(),
+            allow_non_loopback,
+        );
         if should_quit {
             break;
         }
@@ -470,11 +475,55 @@ pub fn run_http_server_with_options(
     Ok(())
 }
 
+/// Returns true if a `Host` header value points to a loopback address (`localhost`, `127.0.0.1`, `::1`).
+fn is_loopback_host_header(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    let host = if trimmed.starts_with('[') {
+        match trimmed.find(']') {
+            Some(end) => &trimmed[1..end],
+            None => return false,
+        }
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        h
+    } else {
+        trimmed
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// Returns true if an `Origin` header value is a loopback HTTP(S) origin.
+fn is_loopback_origin_header(val: &str) -> bool {
+    let trimmed = val.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    match rest {
+        Some(after_scheme) => {
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(after_scheme);
+            is_loopback_host_header(authority)
+        }
+        None => false,
+    }
+}
+
 /// Handle a single HTTP/1.1 request on `stream`. Returns `true` if the server should shut down.
 fn handle_http_connection(
     session: &mut BrowserSession,
     stream: &mut TcpStream,
     auth_token: Option<&str>,
+    allow_non_loopback: bool,
 ) -> bool {
     let parsed = match read_http_request(stream) {
         Ok(r) => r,
@@ -484,6 +533,39 @@ fn handle_http_connection(
             return false;
         }
     };
+
+    if !allow_non_loopback {
+        if let Some((_, host_val)) = parsed
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        {
+            if !is_loopback_host_header(host_val) {
+                let body = stringify(&make_err(
+                    None,
+                    "forbidden_host",
+                    "non-loopback Host header rejected",
+                ));
+                let _ = write_http_response(stream, 403, "Forbidden", &body);
+                return false;
+            }
+        }
+        if let Some((_, origin_val)) = parsed
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        {
+            if !is_loopback_origin_header(origin_val) {
+                let body = stringify(&make_err(
+                    None,
+                    "forbidden_origin",
+                    "non-loopback Origin header rejected",
+                ));
+                let _ = write_http_response(stream, 403, "Forbidden", &body);
+                return false;
+            }
+        }
+    }
 
     let (path, query) = match parsed.target.split_once('?') {
         Some((p, q)) => (p, q),

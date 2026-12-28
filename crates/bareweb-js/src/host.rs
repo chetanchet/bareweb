@@ -115,6 +115,8 @@ pub struct HostState {
     pub page_start: Instant,
     pub max_timers: usize,
     pub max_console_entries: usize,
+    pub max_scripts: usize,
+    pub max_script_bytes: usize,
 }
 
 pub struct HostGuard {
@@ -847,6 +849,34 @@ extern "C" fn native_dispatch(
                 let headers = parse_header_pairs_json(&headers_json);
                 let stats = &mut *state.stats;
                 stats.fetch_requests += 1;
+
+                let target_url = match Url::parse(&resolved) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let json = format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string()));
+                        return js_str(ctx, &json);
+                    }
+                };
+                if !matches!(target_url.scheme.as_str(), "http" | "https") {
+                    stats.fetch_blocked += 1;
+                    let json = format!(
+                        "{{\"error\":\"blocked disallowed fetch scheme '{}'\"}}",
+                        json_escape(&target_url.scheme)
+                    );
+                    return js_str(ctx, &json);
+                }
+                let page_is_loopback = Url::parse(&state.base_url)
+                    .ok()
+                    .map(|p| matches!(p.scheme.as_str(), "http" | "https") && p.is_local_host())
+                    .unwrap_or(false);
+                if target_url.is_local_host() && !page_is_loopback {
+                    stats.fetch_blocked += 1;
+                    let json = format!(
+                        "{{\"error\":\"blocked fetch to loopback host '{}' from non-loopback origin\"}}",
+                        json_escape(&target_url.host)
+                    );
+                    return js_str(ctx, &json);
+                }
 
                 let client = &mut *state.client;
                 let result = client.fetch_with_referer(
