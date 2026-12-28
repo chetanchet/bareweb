@@ -38,7 +38,8 @@ impl ImageStore {
     }
 }
 
-/// Decode PNG/JPEG bytes. Always `None` in the default (non-visual) build.
+/// Decode PNG/JPEG bytes, plus WebP when `--features visual` was built with libwebp.
+/// Always `None` in the default (non-visual) build.
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     #[cfg(feature = "visual")]
     {

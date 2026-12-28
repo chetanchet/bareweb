@@ -52,7 +52,19 @@ extern "C" {
         out_w: *mut c_int,
         out_h: *mut c_int,
     ) -> c_int;
+    fn bw_decode_webp(
+        data: *const c_uchar,
+        len: usize,
+        out_rgba: *mut *mut c_uchar,
+        out_w: *mut c_int,
+        out_h: *mut c_int,
+    ) -> c_int;
+    fn bw_webp_available() -> c_int;
     fn bw_free(p: *mut c_void);
+}
+
+pub fn webp_available() -> bool {
+    unsafe { bw_webp_available() != 0 }
 }
 
 fn font_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -235,26 +247,41 @@ pub fn draw_text(
     true
 }
 
-/// Decode PNG or JPEG bytes into tightly packed RGBA8 pixels.
+/// Decode PNG, JPEG, or (when libwebp was present at build time) WebP bytes.
 pub fn decode_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() >= 8 && bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        return decode_with(bytes, true);
+        return decode_with(bytes, DecodeKind::Png);
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        return decode_with(bytes, false);
+        return decode_with(bytes, DecodeKind::Jpeg);
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return decode_with(bytes, DecodeKind::Webp);
     }
     None
 }
 
-fn decode_with(bytes: &[u8], png: bool) -> Option<(u32, u32, Vec<u8>)> {
+enum DecodeKind {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+fn decode_with(bytes: &[u8], kind: DecodeKind) -> Option<(u32, u32, Vec<u8>)> {
     let mut ptr: *mut c_uchar = std::ptr::null_mut();
     let mut w = 0;
     let mut h = 0;
     let ok = unsafe {
-        if png {
-            bw_decode_png(bytes.as_ptr(), bytes.len(), &mut ptr, &mut w, &mut h)
-        } else {
-            bw_decode_jpeg(bytes.as_ptr(), bytes.len(), &mut ptr, &mut w, &mut h)
+        match kind {
+            DecodeKind::Png => {
+                bw_decode_png(bytes.as_ptr(), bytes.len(), &mut ptr, &mut w, &mut h)
+            }
+            DecodeKind::Jpeg => {
+                bw_decode_jpeg(bytes.as_ptr(), bytes.len(), &mut ptr, &mut w, &mut h)
+            }
+            DecodeKind::Webp => {
+                bw_decode_webp(bytes.as_ptr(), bytes.len(), &mut ptr, &mut w, &mut h)
+            }
         }
     };
     if ok == 0 || ptr.is_null() || w <= 0 || h <= 0 {

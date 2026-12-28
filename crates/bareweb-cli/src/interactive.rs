@@ -40,11 +40,16 @@ pub fn run_interactive(
     gui_requested: bool,
 ) -> Result<(), String> {
     if gui_requested {
-        eprintln!(
-            "bareweb: pure-terminal/headless build (no X11/Wayland GUI toolkit linked).\n\
-             Tip: use `bareweb --headless --screenshot preview.png <url>` for a rendered PNG preview.\n\
-             Continuing in interactive terminal mode."
-        );
+        match crate::gui::run_gui(session, initial_url) {
+            Ok(()) => return Ok(()),
+            Err(_) => {
+                eprintln!(
+                    "bareweb: --gui could not start a graphical window.\n\
+                     Tip: use `bareweb --headless --screenshot preview.png <url>` for a rendered PNG preview.\n\
+                     Continuing in interactive terminal mode."
+                );
+            }
+        }
     }
 
     let mut view = ViewMode::Text;

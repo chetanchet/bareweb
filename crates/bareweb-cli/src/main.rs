@@ -1,6 +1,7 @@
 //! `bareweb` — minimal, zero-Google, privacy-first browser CLI & AI-agent engine.
 
 mod args;
+mod gui;
 mod interactive;
 mod render;
 mod term;

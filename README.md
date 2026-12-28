@@ -22,7 +22,7 @@
 - **2.48 MB binary.** A stripped release build is 2,480,680 bytes (2.48 MB); the opt-in visual build is 2.51 MB. It links only system libraries (OpenSSL, zlib, brotli).
 - **Zero crates.io dependencies.** All six workspace crates are pure Rust `std`, plus a vendored core build of MIT-licensed QuickJS-ng `v0.18.0` for JavaScript.
 - **Privacy-first terminal browser and AI-agent engine.** An interactive TUI, headless dump/screenshot modes, a JSON-RPC agent loop, a loopback-only HTTP control API, and a built-in 18-tool MCP server (`bareweb mcp`).
-- **Real layout and rendering.** CSS Flexbox and CSS tables are always on. `--features visual` adds system FreeType/Fontconfig fonts and PNG/JPEG image decoding.
+- **Real layout and rendering.** CSS Flexbox, CSS Grid, tables, positioning, and inline SVG are always on. `--features visual` adds system FreeType/Fontconfig fonts, PNG/JPEG decoding, and optional WebP when `libwebp` is present at build time.
 
 ## Benchmarks vs Blood Browser v0.1.7
 
@@ -181,7 +181,7 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 | `bareweb-agent` | JSON parser/serializer, stateful `BrowserSession`, JSON-RPC stdio loop, loopback HTTP control API, 18-tool MCP server | None (`std` only) |
 | `bareweb-net` | HTTP/1.1 keep-alive + HTTPS client with strict TLS verification, gzip/deflate/brotli decoding, charset detection, tracker blocklist, tracking-parameter stripping, in-memory cookies, `file://` and `data:` | None (`std` + system `libssl`/`libcrypto`/`libz`/`libbrotlidec`) |
 | `bareweb-dom` | Arena DOM, HTML parser, CSS parser/cascade, selector engine, snapshot/Markdown/agent extraction, form submission | None (`std` only) |
-| `bareweb-layout` | Block/inline/flex/table layout, bitmap font, software framebuffer, PNG encoder; optional `--features visual` FreeType/Fontconfig fonts and PNG/JPEG decoding | None (`std` only; visual links system libs) |
+| `bareweb-layout` | Block/inline/flex/grid/table layout, positioning, bitmap font, software framebuffer, PNG encoder, inline SVG; optional `--features visual` FreeType/Fontconfig fonts and PNG/JPEG/WebP decoding | None (`std` only; visual links system libs) |
 | `bareweb-js` | Sandboxed QuickJS-ng `v0.18.0` with DOM/Web API bridge, timers, in-memory storage, and `bareweb-net`-routed `fetch()` | None (`std` + vendored MIT C core) |
 
 ## Rendering Limitations
@@ -189,16 +189,19 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 bareweb uses a small software renderer. Screenshots are useful for layout debugging and agent inspection; they are not a Chrome/WPT-complete paint.
 
 **Supported today**
-- Block, inline, list-item, CSS Flexbox, and CSS table layout (`table`, `inline-table`, row groups, rows, cells, captions), including nested tables, `colspan`/`rowspan`, and common HTML table attributes (`width`, `cellpadding`, `cellspacing`, `border`, `bgcolor`, `align`, `valign`).
+- Block, inline, list-item, CSS Flexbox, CSS Grid (`fr`, `repeat`, `minmax`, `gap`, `grid-column`), and CSS table layout (`table`, `inline-table`, row groups, rows, cells, captions), including nested tables, `colspan`/`rowspan`, and common HTML table attributes (`width`, `cellpadding`, `cellspacing`, `border`, `bgcolor`, `align`, `valign`).
+- `position: relative/absolute/fixed/sticky`, `z-index` paint order, and `box-sizing: content-box | border-box`.
+- `border-radius`, `opacity`, and basic inline `<svg>` rasterization (`viewBox`, `rect`, `circle`, `ellipse`, `line`, `polygon`, `polyline`, and `M/L/H/V/Z` paths).
 - Basic `float: left/right` so a sidebar can sit beside in-flow content.
 - `display: none`, the HTML `hidden` attribute, `visibility: hidden`, and collapsed `width:0; height:0; overflow:hidden` boxes are omitted from layout and paint.
 - Default build: 8×16 bitmap font and compact image placeholders. Tiny UI images and SVGs use a small box instead of a large `[img: …]` label.
-- `--features visual`: system FreeType/Fontconfig fonts and PNG/JPEG decoding.
+- `--gui`: X11 window (loaded at runtime) with Back/Forward, URL bar, loading indicator, wheel scrolling, and text-input editing.
+- `--features visual`: system FreeType/Fontconfig fonts and PNG/JPEG decoding. WebP decoding is enabled only when system `libwebp` is available at build time.
 
 **Not implemented yet**
-- CSS Grid, full CSS positioning (`absolute`/`fixed`/`sticky`), and complete float/clear wrapping.
-- SVG rasterization, `<canvas>`, WebGL, and WebGPU.
-- Full Web Platform Tests / Chrome parity (advanced selectors, stacking, scrolling containers, web fonts as a separate download, and many CSS properties).
+- Complete float/clear wrapping and scrolling containers.
+- `<canvas>`, WebGL, and WebGPU.
+- Full Web Platform Tests / Chrome parity (advanced selectors, stacking, web fonts as a separate download, and many CSS properties).
 
 ## License
 

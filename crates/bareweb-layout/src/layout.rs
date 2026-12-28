@@ -7,6 +7,7 @@ use bareweb_dom::{
     NodeId, NodeKind, TextAlign,
 };
 
+use crate::extra_css::{resolve_extra_styles, BoxSizing, ExtraStyleMap, Position};
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::framebuffer::Framebuffer;
 use crate::image::{parse_dim_attr, resolve_image_size, ImageStore};
@@ -79,6 +80,22 @@ pub enum RenderCommand {
         src_h: u32,
         rgba: Vec<u8>,
     },
+    FillRoundRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: Color,
+    },
+    StrokeRoundRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: Color,
+    },
 }
 
 /// Clickable region in document coordinates mapping back to a DOM node.
@@ -110,6 +127,22 @@ pub struct LayoutResult {
     pub commands: DisplayList,
     pub hits: Vec<HitRegion>,
     pub boxes: Vec<LayoutBox>,
+    /// Command indices that belong to `position:fixed` layers (painted in viewport space).
+    pub fixed_commands: Vec<bool>,
+    /// Sticky boxes: `(node box index unused, orig_y, top, cmd_start, cmd_end)`.
+    pub sticky_layers: Vec<StickyLayer>,
+}
+
+/// A `position:sticky` paint range clamped against the viewport while scrolling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickyLayer {
+    pub orig_y: i32,
+    pub top: i32,
+    pub height: i32,
+    pub cmd_start: usize,
+    pub cmd_end: usize,
+    pub hit_start: usize,
+    pub hit_end: usize,
 }
 
 impl LayoutResult {
@@ -125,10 +158,23 @@ impl LayoutResult {
     }
 }
 
+#[derive(Clone, Debug)]
+struct OutOfFlow {
+    node_id: NodeId,
+}
+
+#[derive(Clone, Debug)]
+struct ContainingBlock {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
 /// Inherited inline/text context propagated down the DOM tree during layout.
 #[derive(Debug, Clone)]
 pub(crate) struct TextStyle {
-    color: Color,
+    pub(crate) color: Color,
     scale: u32,
     bold: bool,
     underline: bool,
@@ -156,7 +202,7 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
-    fn font_spec(&self) -> FontSpec {
+    pub(crate) fn font_spec(&self) -> FontSpec {
         FontSpec {
             font_size: self.font_size,
             family: self.family,
@@ -190,10 +236,24 @@ pub(crate) struct Layouter<'a> {
     pub(crate) float_right: i32,
     pub(crate) float_bottom: i32,
     pub(crate) last_cell_used_width: i32,
+    pub(crate) extra: ExtraStyleMap,
+    pub(crate) viewport_w: i32,
+    pub(crate) viewport_h: i32,
+    deferred_out_of_flow: Vec<OutOfFlow>,
+    positioned_boxes: Vec<(NodeId, ContainingBlock)>,
+    sticky_pending: Vec<StickyLayer>,
+    painting_fixed: bool,
+    pending_layers: Vec<(i32, usize, usize, usize, usize, usize, usize)>,
 }
 
 impl<'a> Layouter<'a> {
-    fn new(doc: &'a Document, images: &'a ImageStore) -> Self {
+    fn new(
+        doc: &'a Document,
+        images: &'a ImageStore,
+        extra: ExtraStyleMap,
+        viewport_w: i32,
+        viewport_h: i32,
+    ) -> Self {
         Self {
             doc,
             images,
@@ -206,6 +266,20 @@ impl<'a> Layouter<'a> {
             float_right: 0,
             float_bottom: 0,
             last_cell_used_width: 0,
+            extra,
+            viewport_w,
+            viewport_h,
+            deferred_out_of_flow: Vec::new(),
+            positioned_boxes: Vec::new(),
+            sticky_pending: Vec::new(),
+            painting_fixed: false,
+            pending_layers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn defer_out_of_flow(&mut self, node_id: NodeId) {
+        if !self.deferred_out_of_flow.iter().any(|d| d.node_id == node_id) {
+            self.deferred_out_of_flow.push(OutOfFlow { node_id });
         }
     }
 
@@ -253,6 +327,8 @@ impl<'a> Layouter<'a> {
 
         let root_style = TextStyle::default();
         self.layout_children(self.doc.root, x, avail_w, &mut cursor_y, &root_style);
+        self.place_out_of_flow_elements();
+        self.apply_z_index_order();
         self.note_bottom(cursor_y + DEFAULT_PAGE_PAD_Y);
     }
 
@@ -352,10 +428,40 @@ impl<'a> Layouter<'a> {
                         _ => {}
                     }
 
+                    let extra = self.extra.get(child_id);
+                    if extra.position.is_out_of_flow() {
+                        inline_ctx.flush_all(self, cursor_y);
+                        self.defer_out_of_flow(child_id);
+                        inline_ctx.reset(*cursor_y);
+                        continue;
+                    }
+
+                    if tag_l == "svg" {
+                        inline_ctx.flush_all(self, cursor_y);
+                        self.layout_svg(child_id, x, avail_w, cursor_y);
+                        inline_ctx.reset(*cursor_y);
+                        continue;
+                    }
+
                     let child_style = derive_text_style(tag_l, computed, inherited, child_id);
 
                     match computed.display {
                         Display::None => continue,
+                        Display::Inline if extra.is_grid() => {
+                            inline_ctx.flush_all(self, cursor_y);
+                            let (fx, fw) = self.flow_box(x, avail_w, *cursor_y);
+                            self.layout_block(
+                                child_id,
+                                tag_l,
+                                computed,
+                                fx,
+                                fw,
+                                cursor_y,
+                                &child_style,
+                            );
+                            let (fx, fw) = self.flow_box(x, avail_w, *cursor_y);
+                            inline_ctx = InlineCursor::new(fx, fw, *cursor_y, inherited.align);
+                        }
                         Display::Inline => {
                             // Inline container (e.g., <a>, <span>, <strong>, <em>, <code>)
                             let hit = if tag_l == "a" {
@@ -495,6 +601,19 @@ impl<'a> Layouter<'a> {
                         inline_ctx.force_break(self, style.scale);
                         continue;
                     }
+                    let nested_extra = self.extra.get(cid);
+                    if nested_extra.position.is_out_of_flow() {
+                        self.defer_out_of_flow(cid);
+                        continue;
+                    }
+                    if tag_l == "svg" {
+                        let mut y = inline_ctx.cur_y;
+                        inline_ctx.flush_all(self, &mut y);
+                        self.layout_svg(cid, inline_ctx.start_x, inline_ctx.max_w, &mut y);
+                        inline_ctx.reset(y);
+                        continue;
+                    }
+
                     if matches!(tag_l, "input" | "button" | "textarea" | "select" | "img" | "hr") {
                         // Flush inline run, lay out the widget as a block row, then resume.
                         let mut y = inline_ctx.cur_y;
@@ -713,10 +832,14 @@ impl<'a> Layouter<'a> {
         let mut box_x = parent_x + ml;
         let max_box_w = (parent_w - ml - mr).max(GLYPH_WIDTH as i32);
         // Tables resolve percentage/fixed widths themselves so nested `%` is not applied twice.
+        let extra = self.extra.get(node_id);
+        let border = px_i32(computed.border_width);
         let explicit_w = if computed.display.is_table() {
             None
         } else {
-            resolve_used_width(computed, max_box_w)
+            resolve_used_width(computed, max_box_w).map(|w| {
+                used_border_box_size(w, pl + pr, border, extra.box_sizing)
+            })
         };
         let mut box_w = match explicit_w {
             Some(w) => w.min(max_box_w).max(GLYPH_WIDTH as i32),
@@ -725,18 +848,31 @@ impl<'a> Layouter<'a> {
         let box_top = *cursor_y;
         let cmd_start = self.commands.len();
         let hit_start = self.hits.len();
+        let box_start = self.boxes.len();
 
         // Reserve space for background fill if element has a visible background color.
+        let radius = extra.border_radius.resolve(box_w.min(self.viewport_h.max(box_w)));
         let bg_cmd_idx = computed.background.and_then(|bg| {
             if bg.a > 0 {
                 let idx = self.commands.len();
-                self.commands.push(RenderCommand::FillRect {
-                    x: box_x,
-                    y: box_top,
-                    w: box_w,
-                    h: 0,
-                    color: bg,
-                });
+                if radius > 0 {
+                    self.commands.push(RenderCommand::FillRoundRect {
+                        x: box_x,
+                        y: box_top,
+                        w: box_w,
+                        h: 0,
+                        radius,
+                        color: bg,
+                    });
+                } else {
+                    self.commands.push(RenderCommand::FillRect {
+                        x: box_x,
+                        y: box_top,
+                        w: box_w,
+                        h: 0,
+                        color: bg,
+                    });
+                }
                 Some(idx)
             } else {
                 None
@@ -766,7 +902,9 @@ impl<'a> Layouter<'a> {
             });
         }
 
-        if computed.display.is_table() {
+        if extra.is_grid() {
+            crate::grid::layout_grid(self, node_id, computed, content_x, content_w, &mut inner_y, style);
+        } else if computed.display.is_table() {
             self.layout_table(node_id, computed, content_x, content_w, &mut inner_y, style);
         } else if matches!(computed.display, Display::Flex | Display::InlineFlex) {
             self.layout_flex(node_id, computed, content_x, content_w, &mut inner_y, style);
@@ -786,35 +924,100 @@ impl<'a> Layouter<'a> {
                 box_x = b.x;
             }
             if let Some(idx) = bg_cmd_idx {
-                if let RenderCommand::FillRect { x, w, .. } = &mut self.commands[idx] {
-                    *x = box_x;
-                    *w = box_w;
-                }
+                set_fill_geom(&mut self.commands[idx], Some(box_x), None, Some(box_w), None);
             }
         } else if self.shrink_to_fit && explicit_w.is_none() {
             let used = self.used_right_from(cmd_start, hit_start, box_x, box_top);
             let fitted = (used - box_x + pr).max(pl + pr + GLYPH_WIDTH as i32);
             box_w = fitted.min(max_box_w).max(GLYPH_WIDTH as i32);
             if let Some(idx) = bg_cmd_idx {
-                if let RenderCommand::FillRect { w, .. } = &mut self.commands[idx] {
-                    *w = box_w;
-                }
+                set_fill_geom(&mut self.commands[idx], None, None, Some(box_w), None);
             }
         }
 
         let mut box_h = (inner_y + pb) - box_top;
-        if let Some(h) = computed.height {
+        if let Some(h) = resolve_used_height(computed, self.viewport_h) {
+            let used_h = used_border_box_size(h, pt + pb, border, extra.box_sizing);
+            if used_h > 0 {
+                box_h = box_h.max(used_h);
+            }
+        } else if let Some(h) = computed.height {
             if h > 0.0 {
                 box_h = box_h.max(h.round() as i32);
             }
         }
         if let Some(idx) = bg_cmd_idx {
-            if let RenderCommand::FillRect { h, .. } = &mut self.commands[idx] {
-                *h = box_h.max(0);
+            set_fill_geom(&mut self.commands[idx], None, None, None, Some(box_h.max(0)));
+        }
+
+        if radius > 0 && border > 0 {
+            self.commands.push(RenderCommand::StrokeRoundRect {
+                x: box_x,
+                y: box_top,
+                w: box_w,
+                h: box_h.max(0),
+                radius,
+                color: DEFAULT_BORDER_COLOR,
+            });
+        }
+
+        let cmd_end_before_shift = self.commands.len();
+        let hit_end_before_shift = self.hits.len();
+
+        self.record_box(node_id, box_x, box_top, box_w, box_h);
+
+        if extra.position.is_positioned() {
+            self.positioned_boxes.push((
+                node_id,
+                ContainingBlock {
+                    x: box_x,
+                    y: box_top,
+                    w: box_w,
+                    h: box_h,
+                },
+            ));
+        }
+
+        if extra.position == Position::Relative || extra.position == Position::Sticky {
+            let dx = extra
+                .left
+                .map(|l| l.resolve(max_box_w))
+                .or_else(|| extra.right.map(|r| -r.resolve(max_box_w)))
+                .unwrap_or(0);
+            let dy = extra
+                .top
+                .map(|t| t.resolve(self.viewport_h))
+                .or_else(|| extra.bottom.map(|b| -b.resolve(self.viewport_h)))
+                .unwrap_or(0);
+            if dx != 0 || dy != 0 {
+                self.translate_range(
+                    cmd_start,
+                    cmd_end_before_shift,
+                    hit_start,
+                    hit_end_before_shift,
+                    box_start,
+                    self.boxes.len(),
+                    dx,
+                    dy,
+                );
+            }
+            if extra.position == Position::Sticky {
+                self.sticky_pending.push(StickyLayer {
+                    orig_y: box_top + dy,
+                    top: extra.top.map(|t| t.resolve(self.viewport_h)).unwrap_or(0),
+                    height: box_h,
+                    cmd_start,
+                    cmd_end: self.commands.len(),
+                    hit_start,
+                    hit_end: self.hits.len(),
+                });
             }
         }
 
-        self.record_box(node_id, box_x, box_top, box_w, box_h);
+        if extra.opacity < 0.999 {
+            apply_opacity_range(&mut self.commands[cmd_start..], extra.opacity);
+        }
+
         *cursor_y = box_top + box_h + mb;
         self.note_bottom(box_top + box_h);
     }
@@ -835,6 +1038,8 @@ impl<'a> Layouter<'a> {
             match cmd {
                 RenderCommand::FillRect { x, y, w, .. }
                 | RenderCommand::StrokeRect { x, y, w, .. }
+                | RenderCommand::FillRoundRect { x, y, w, .. }
+                | RenderCommand::StrokeRoundRect { x, y, w, .. }
                 | RenderCommand::BlitImage { x, y, w, .. } => {
                     if *y + 1 >= origin_y {
                         right = right.max(*x + *w);
@@ -1165,6 +1370,264 @@ impl<'a> Layouter<'a> {
         });
         *cursor_y += h + 4;
         self.note_bottom(*cursor_y);
+    }
+
+    pub(crate) fn emit_text_public(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: String,
+        color: Color,
+        style: &TextStyle,
+    ) {
+        if !text.is_empty() {
+            self.emit_text(x, y, text, color, style);
+        }
+    }
+
+    pub(crate) fn layout_img_public(
+        &mut self,
+        node_id: NodeId,
+        x: i32,
+        avail_w: i32,
+        cursor_y: &mut i32,
+    ) {
+        self.layout_img(node_id, x, avail_w, cursor_y);
+    }
+
+    pub(crate) fn layout_input_public(
+        &mut self,
+        node_id: NodeId,
+        input_type: &str,
+        x: i32,
+        avail_w: i32,
+        cursor_y: &mut i32,
+    ) {
+        self.layout_input(node_id, input_type, x, avail_w, cursor_y);
+    }
+
+    pub(crate) fn layout_textarea_public(
+        &mut self,
+        node_id: NodeId,
+        x: i32,
+        avail_w: i32,
+        cursor_y: &mut i32,
+    ) {
+        self.layout_textarea(node_id, x, avail_w, cursor_y);
+    }
+
+    pub(crate) fn layout_button_public(
+        &mut self,
+        node_id: NodeId,
+        x: i32,
+        avail_w: i32,
+        cursor_y: &mut i32,
+    ) {
+        self.layout_button(node_id, x, avail_w, cursor_y);
+    }
+
+    pub(crate) fn layout_select_public(
+        &mut self,
+        node_id: NodeId,
+        x: i32,
+        avail_w: i32,
+        cursor_y: &mut i32,
+    ) {
+        self.layout_select(node_id, x, avail_w, cursor_y);
+    }
+
+    pub(crate) fn layout_svg_public(
+        &mut self,
+        node_id: NodeId,
+        x: i32,
+        avail_w: i32,
+        cursor_y: &mut i32,
+    ) {
+        self.layout_svg(node_id, x, avail_w, cursor_y);
+    }
+
+    fn layout_svg(&mut self, node_id: NodeId, x: i32, avail_w: i32, cursor_y: &mut i32) {
+        let computed = self.doc.get(node_id).and_then(|n| n.computed());
+        let css_w = computed.and_then(|c| c.width).map(|w| w.round() as i32);
+        let css_h = computed.and_then(|c| c.height).map(|h| h.round() as i32);
+        let Some(image) = crate::svg::rasterize_svg(self.doc, node_id, css_w, css_h) else {
+            return;
+        };
+        let w = (image.width as i32).min(avail_w.max(1)).max(1);
+        let h = if image.width > 0 {
+            ((image.height as i32) * w / image.width as i32).max(1)
+        } else {
+            image.height as i32
+        };
+        *cursor_y += 1;
+        self.commands.push(RenderCommand::BlitImage {
+            x,
+            y: *cursor_y,
+            w,
+            h,
+            src_w: image.width,
+            src_h: image.height,
+            rgba: image.rgba,
+        });
+        self.record_box(node_id, x, *cursor_y, w, h);
+        self.hits.push(HitRegion {
+            x,
+            y: *cursor_y,
+            w,
+            h,
+            node_id,
+        });
+        *cursor_y += h + 2;
+        self.note_bottom(*cursor_y);
+    }
+
+    fn containing_block_for(&self, node_id: NodeId, fixed: bool) -> ContainingBlock {
+        if fixed {
+            return ContainingBlock {
+                x: 0,
+                y: 0,
+                w: self.viewport_w,
+                h: self.viewport_h,
+            };
+        }
+        let mut current = self.doc.get(node_id).and_then(|n| n.parent);
+        while let Some(id) = current {
+            let extra = self.extra.get(id);
+            if extra.position.is_positioned() {
+                if let Some((_, cb)) = self.positioned_boxes.iter().rev().find(|(n, _)| *n == id) {
+                    return cb.clone();
+                }
+                if let Some(b) = self.boxes.iter().rev().find(|b| b.node_id == id) {
+                    return ContainingBlock {
+                        x: b.x,
+                        y: b.y,
+                        w: b.width,
+                        h: b.height,
+                    };
+                }
+            }
+            current = self.doc.get(id).and_then(|n| n.parent);
+        }
+        ContainingBlock {
+            x: 0,
+            y: 0,
+            w: self.viewport_w,
+            h: self.viewport_h,
+        }
+    }
+
+    fn place_out_of_flow_elements(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_out_of_flow);
+        let mut layers: Vec<(i32, usize, usize, usize, usize, usize, usize)> = Vec::new();
+        for item in pending {
+            let extra = self.extra.get(item.node_id);
+            let Some(node) = self.doc.get(item.node_id) else {
+                continue;
+            };
+            let NodeKind::Element { tag, computed, .. } = &node.kind else {
+                continue;
+            };
+            let tag = tag.clone();
+            let computed = computed.clone();
+            let cb = self.containing_block_for(item.node_id, extra.position == Position::Fixed);
+            let cmd_start = self.commands.len();
+            let hit_start = self.hits.len();
+            let box_start = self.boxes.len();
+            let style = derive_text_style(&tag, &computed, &TextStyle::default(), item.node_id);
+            let mut y = cb.y;
+            let specified_w = resolve_used_width(&computed, cb.w);
+            let avail = specified_w.unwrap_or(cb.w).max(GLYPH_WIDTH as i32);
+            self.painting_fixed = extra.position == Position::Fixed;
+            self.layout_block(item.node_id, &tag, &computed, cb.x, cb.w.max(avail), &mut y, &style);
+            self.painting_fixed = false;
+
+            let placed = self
+                .boxes
+                .iter()
+                .rev()
+                .find(|b| b.node_id == item.node_id)
+                .cloned();
+            if let Some(b) = placed {
+                let mut nx = b.x;
+                let mut ny = b.y;
+                if let Some(left) = extra.left {
+                    nx = cb.x + left.resolve(cb.w);
+                } else if let Some(right) = extra.right {
+                    nx = cb.x + cb.w - right.resolve(cb.w) - b.width;
+                }
+                if let Some(top) = extra.top {
+                    ny = cb.y + top.resolve(cb.h);
+                } else if let Some(bottom) = extra.bottom {
+                    ny = cb.y + cb.h - bottom.resolve(cb.h) - b.height;
+                }
+                let dx = nx - b.x;
+                let dy = ny - b.y;
+                if dx != 0 || dy != 0 {
+                    self.translate_range(
+                        cmd_start,
+                        self.commands.len(),
+                        hit_start,
+                        self.hits.len(),
+                        box_start,
+                        self.boxes.len(),
+                        dx,
+                        dy,
+                    );
+                }
+            }
+            let z = extra.z_index.unwrap_or(0);
+            layers.push((
+                z,
+                cmd_start,
+                self.commands.len(),
+                hit_start,
+                self.hits.len(),
+                box_start,
+                self.boxes.len(),
+            ));
+        }
+        self.pending_layers = layers;
+    }
+
+    fn apply_z_index_order(&mut self) {
+        if self.pending_layers.is_empty() {
+            return;
+        }
+        let mut layers = std::mem::take(&mut self.pending_layers);
+        layers.sort_by_key(|l| l.0);
+        // Rebuild command/hit lists: in-flow first, then positioned layers by z-index.
+        let mut new_commands = Vec::new();
+        let mut new_hits = Vec::new();
+        let mut taken_cmd = vec![false; self.commands.len()];
+        let mut taken_hit = vec![false; self.hits.len()];
+        for layer in &layers {
+            for i in layer.1..layer.2 {
+                if i < taken_cmd.len() {
+                    taken_cmd[i] = true;
+                }
+            }
+            for i in layer.3..layer.4 {
+                if i < taken_hit.len() {
+                    taken_hit[i] = true;
+                }
+            }
+        }
+        for (i, cmd) in self.commands.iter().enumerate() {
+            if !taken_cmd[i] {
+                new_commands.push(cmd.clone());
+            }
+        }
+        for (i, hit) in self.hits.iter().enumerate() {
+            if !taken_hit[i] {
+                new_hits.push(hit.clone());
+            }
+        }
+        for layer in layers {
+            new_commands.extend(self.commands[layer.1..layer.2].iter().cloned());
+            new_hits.extend(self.hits[layer.3..layer.4].iter().cloned());
+        }
+        self.commands = new_commands;
+        self.hits = new_hits;
     }
 
     fn layout_img(&mut self, node_id: NodeId, x: i32, avail_w: i32, cursor_y: &mut i32) {
@@ -1677,7 +2140,7 @@ impl<'a> Layouter<'a> {
         (w, h, cmd_start, hit_start, box_start)
     }
 
-    fn translate_range(
+    pub(crate) fn translate_range(
         &mut self,
         cmd_start: usize,
         cmd_end: usize,
@@ -1692,6 +2155,8 @@ impl<'a> Layouter<'a> {
             match cmd {
                 RenderCommand::FillRect { x, y, .. }
                 | RenderCommand::StrokeRect { x, y, .. }
+                | RenderCommand::FillRoundRect { x, y, .. }
+                | RenderCommand::StrokeRoundRect { x, y, .. }
                 | RenderCommand::DrawText { x, y, .. }
                 | RenderCommand::BlitImage { x, y, .. } => {
                     *x += dx;
@@ -2076,6 +2541,71 @@ pub(crate) fn is_visually_hidden(computed: &ComputedStyle) -> bool {
     tiny(computed.width) && tiny(computed.height)
 }
 
+fn used_border_box_size(specified: i32, padding: i32, border: i32, sizing: BoxSizing) -> i32 {
+    match sizing {
+        BoxSizing::BorderBox => specified.max(0),
+        BoxSizing::ContentBox => specified.saturating_add(padding).saturating_add(border.saturating_mul(2)).max(0),
+    }
+}
+
+fn set_fill_geom(cmd: &mut RenderCommand, x: Option<i32>, y: Option<i32>, w: Option<i32>, h: Option<i32>) {
+    match cmd {
+        RenderCommand::FillRect {
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+            ..
+        }
+        | RenderCommand::FillRoundRect {
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+            ..
+        } => {
+            if let Some(v) = x {
+                *cx = v;
+            }
+            if let Some(v) = y {
+                *cy = v;
+            }
+            if let Some(v) = w {
+                *cw = v;
+            }
+            if let Some(v) = h {
+                *ch = v;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_opacity_range(commands: &mut [RenderCommand], opacity: f32) {
+    let factor = opacity.clamp(0.0, 1.0);
+    if factor >= 0.999 {
+        return;
+    }
+    let scale = |c: &mut Color| {
+        c.a = ((c.a as f32) * factor).round().clamp(0.0, 255.0) as u8;
+    };
+    for cmd in commands {
+        match cmd {
+            RenderCommand::FillRect { color, .. }
+            | RenderCommand::StrokeRect { color, .. }
+            | RenderCommand::FillRoundRect { color, .. }
+            | RenderCommand::StrokeRoundRect { color, .. }
+            | RenderCommand::DrawLine { color, .. }
+            | RenderCommand::DrawText { color, .. } => scale(color),
+            RenderCommand::BlitImage { rgba, .. } => {
+                for px in rgba.chunks_exact_mut(4) {
+                    px[3] = ((px[3] as f32) * factor).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn resolve_used_width(computed: &ComputedStyle, containing: i32) -> Option<i32> {
     if let Some(pct) = computed.width_pct {
         let px = ((containing.max(0) as f32) * pct / 100.0).round() as i32;
@@ -2172,17 +2702,63 @@ pub fn layout_document_with_images(
     images: &ImageStore,
 ) -> LayoutResult {
     let vw = viewport_width.max(1);
-    let mut layouter = Layouter::new(doc, images);
+    let vh = viewport_height.max(1);
+    let extra = resolve_extra_styles(doc);
+    let mut layouter = Layouter::new(doc, images, extra, vw as i32, vh as i32);
     layouter.layout_root(vw as i32);
+
+    let sticky_layers = layouter.sticky_pending.clone();
+    let fixed_nodes: Vec<NodeId> = doc
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, _)| {
+            let id = NodeId(i);
+            if layouter.extra.get(id).position == Position::Fixed {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut fixed_commands = vec![false; layouter.commands.len()];
+    if !fixed_nodes.is_empty() {
+        for b in &layouter.boxes {
+            if fixed_nodes.contains(&b.node_id) {
+                for (i, cmd) in layouter.commands.iter().enumerate() {
+                    if command_overlaps_box(cmd, b) {
+                        fixed_commands[i] = true;
+                    }
+                }
+            }
+        }
+    }
 
     LayoutResult {
         width: vw,
-        height: viewport_height,
+        height: vh,
         content_height: layouter.content_height.max(0) as u32,
         commands: layouter.commands,
         hits: layouter.hits,
         boxes: layouter.boxes,
+        fixed_commands,
+        sticky_layers,
     }
+}
+
+fn command_overlaps_box(cmd: &RenderCommand, b: &LayoutBox) -> bool {
+    let (x, y, w, h) = match cmd {
+        RenderCommand::FillRect { x, y, w, h, .. }
+        | RenderCommand::StrokeRect { x, y, w, h, .. }
+        | RenderCommand::FillRoundRect { x, y, w, h, .. }
+        | RenderCommand::StrokeRoundRect { x, y, w, h, .. }
+        | RenderCommand::BlitImage { x, y, w, h, .. } => (*x, *y, *w, *h),
+        RenderCommand::DrawText { x, y, .. } => (*x, *y, 8, 16),
+        RenderCommand::DrawLine { x0, y0, x1, y1, .. } => {
+            ((*x0).min(*x1), (*y0).min(*y1), (*x0 - *x1).abs().max(1), (*y0 - *y1).abs().max(1))
+        }
+    };
+    x < b.x + b.width && x + w > b.x && y < b.y + b.height && y + h > b.y
 }
 
 /// Rasterize a [`LayoutResult`] scrolled vertically by `scroll_y` pixels into an RGBA8 [`Framebuffer`].
@@ -2192,20 +2768,54 @@ pub fn render_layout(layout: &LayoutResult, scroll_y: i32, bg: Color) -> Framebu
         fb.clear(bg);
     }
 
-    for cmd in &layout.commands {
+    for (idx, cmd) in layout.commands.iter().enumerate() {
+        let fixed = layout.fixed_commands.get(idx).copied().unwrap_or(false);
+        let mut scroll = if fixed { 0 } else { scroll_y };
+        if !fixed {
+            for sticky in &layout.sticky_layers {
+                if idx >= sticky.cmd_start && idx < sticky.cmd_end {
+                    let view_y = sticky.orig_y - scroll_y;
+                    let clamped = view_y.max(sticky.top);
+                    // Convert the clamped viewport y back into a document-space shift.
+                    let painted = clamped + scroll_y;
+                    scroll = scroll_y - (painted - sticky.orig_y);
+                    break;
+                }
+            }
+        }
         match cmd {
             RenderCommand::FillRect { x, y, w, h, color } => {
-                fb.fill_rect(*x, y.saturating_sub(scroll_y), *w, *h, *color);
+                fb.fill_rect(*x, y.saturating_sub(scroll), *w, *h, *color);
             }
             RenderCommand::StrokeRect { x, y, w, h, color } => {
-                fb.draw_rect_outline(*x, y.saturating_sub(scroll_y), *w, *h, *color);
+                fb.draw_rect_outline(*x, y.saturating_sub(scroll), *w, *h, *color);
+            }
+            RenderCommand::FillRoundRect {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                color,
+            } => {
+                fb.fill_round_rect(*x, y.saturating_sub(scroll), *w, *h, *radius, *color);
+            }
+            RenderCommand::StrokeRoundRect {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                color,
+            } => {
+                fb.stroke_round_rect(*x, y.saturating_sub(scroll), *w, *h, *radius, *color);
             }
             RenderCommand::DrawLine { x0, y0, x1, y1, color } => {
                 fb.draw_line(
                     *x0,
-                    y0.saturating_sub(scroll_y),
+                    y0.saturating_sub(scroll),
                     *x1,
-                    y1.saturating_sub(scroll_y),
+                    y1.saturating_sub(scroll),
                     *color,
                 );
             }
@@ -2222,7 +2832,7 @@ pub fn render_layout(layout: &LayoutResult, scroll_y: i32, bg: Color) -> Framebu
             } => {
                 fb.draw_text_ex(
                     *x,
-                    y.saturating_sub(scroll_y),
+                    y.saturating_sub(scroll),
                     text,
                     *color,
                     FontSpec {
@@ -2243,21 +2853,15 @@ pub fn render_layout(layout: &LayoutResult, scroll_y: i32, bg: Color) -> Framebu
                 src_h,
                 rgba,
             } => {
-                #[cfg(feature = "visual")]
-                crate::visual::blit_scaled(
-                    &mut fb,
+                fb.blit_rgba_scaled(
                     *x,
-                    y.saturating_sub(scroll_y),
+                    y.saturating_sub(scroll),
                     *w,
                     *h,
                     *src_w,
                     *src_h,
                     rgba,
                 );
-                #[cfg(not(feature = "visual"))]
-                {
-                    let _ = (x, y, w, h, src_w, src_h, rgba);
-                }
             }
         }
     }

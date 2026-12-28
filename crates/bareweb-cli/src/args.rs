@@ -529,7 +529,7 @@ USAGE:
 
 MODES:
   <url>                    Interactive terminal browser (single-key TTY or line prompt)
-  --gui                    Request graphical preview (pure-terminal build prints note & renders)
+  --gui                    Open a graphical window with Back/Forward, URL bar, and scrolling
   --headless               Run without interactive UI (implied by headless modes below)
   --dump [FORMAT] <url>... Fetch one or more URLs and print text|markdown|json|agent|links
   -j, --jobs <N>           Parallel page workers for multi-URL --dump (1..=64, default 1)

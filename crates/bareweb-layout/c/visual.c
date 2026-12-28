@@ -16,6 +16,9 @@
 #include <jpeglib.h>
 #include <setjmp.h>
 #include <unistd.h>
+#ifdef BW_HAVE_WEBP
+#include <webp/decode.h>
+#endif
 
 static FT_Library g_ft;
 static int g_ready = 0;
@@ -369,6 +372,46 @@ int bw_decode_jpeg(const unsigned char *data, size_t len,
     *out_w = w;
     *out_h = h;
     return 1;
+}
+
+int bw_decode_webp(const unsigned char *data, size_t len,
+                   unsigned char **out_rgba, int *out_w, int *out_h) {
+#ifdef BW_HAVE_WEBP
+    if (!data || len < 12 || !out_rgba || !out_w || !out_h) return 0;
+    int w = 0, h = 0;
+    if (!WebPGetInfo(data, len, &w, &h) || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        return 0;
+    }
+    unsigned char *decoded = WebPDecodeRGBA(data, len, &w, &h);
+    if (!decoded) return 0;
+    size_t nbytes = (size_t)w * (size_t)h * 4;
+    unsigned char *rgba = (unsigned char *)malloc(nbytes);
+    if (!rgba) {
+        WebPFree(decoded);
+        return 0;
+    }
+    memcpy(rgba, decoded, nbytes);
+    WebPFree(decoded);
+    *out_rgba = rgba;
+    *out_w = w;
+    *out_h = h;
+    return 1;
+#else
+    (void)data;
+    (void)len;
+    (void)out_rgba;
+    (void)out_w;
+    (void)out_h;
+    return 0;
+#endif
+}
+
+int bw_webp_available(void) {
+#ifdef BW_HAVE_WEBP
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 void bw_free(void *p) {

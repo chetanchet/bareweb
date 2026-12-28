@@ -182,6 +182,112 @@ impl Framebuffer {
         }
     }
 
+    /// Fill a rounded rectangle. `radius` is clamped to half the smaller side.
+    /// A radius of `>= min(w,h)/2` produces a pill or circle.
+    pub fn fill_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
+        if w <= 0 || h <= 0 || color.a == 0 {
+            return;
+        }
+        let r = radius.max(0).min(w / 2).min(h / 2);
+        if r <= 0 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        self.fill_rect(x + r, y, w - 2 * r, h, color);
+        self.fill_rect(x, y + r, r, h - 2 * r, color);
+        self.fill_rect(x + w - r, y + r, r, h - 2 * r, color);
+        self.fill_circle_quadrant(x + r, y + r, r, color, true, true);
+        self.fill_circle_quadrant(x + w - r - 1, y + r, r, color, false, true);
+        self.fill_circle_quadrant(x + r, y + h - r - 1, r, color, true, false);
+        self.fill_circle_quadrant(x + w - r - 1, y + h - r - 1, r, color, false, false);
+    }
+
+    /// Stroke a rounded rectangle outline.
+    pub fn stroke_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
+        if w <= 0 || h <= 0 || color.a == 0 {
+            return;
+        }
+        let r = radius.max(0).min(w / 2).min(h / 2);
+        if r <= 0 {
+            self.draw_rect_outline(x, y, w, h, color);
+            return;
+        }
+        self.draw_line(x + r, y, x + w - r - 1, y, color);
+        self.draw_line(x + r, y + h - 1, x + w - r - 1, y + h - 1, color);
+        self.draw_line(x, y + r, x, y + h - r - 1, color);
+        self.draw_line(x + w - 1, y + r, x + w - 1, y + h - r - 1, color);
+        self.stroke_circle_quadrant(x + r, y + r, r, color, true, true);
+        self.stroke_circle_quadrant(x + w - r - 1, y + r, r, color, false, true);
+        self.stroke_circle_quadrant(x + r, y + h - r - 1, r, color, true, false);
+        self.stroke_circle_quadrant(x + w - r - 1, y + h - r - 1, r, color, false, false);
+    }
+
+    fn fill_circle_quadrant(&mut self, cx: i32, cy: i32, r: i32, color: Color, left: bool, top: bool) {
+        let r2 = r * r;
+        for dy in 0..=r {
+            for dx in 0..=r {
+                if dx * dx + dy * dy <= r2 {
+                    let px = if left { cx - dx } else { cx + dx };
+                    let py = if top { cy - dy } else { cy + dy };
+                    self.set_pixel(px, py, color);
+                }
+            }
+        }
+    }
+
+    fn stroke_circle_quadrant(&mut self, cx: i32, cy: i32, r: i32, color: Color, left: bool, top: bool) {
+        let r2 = r * r;
+        let inner = (r - 1).max(0);
+        let inner2 = inner * inner;
+        for dy in 0..=r {
+            for dx in 0..=r {
+                let d = dx * dx + dy * dy;
+                if d <= r2 && d >= inner2 {
+                    let px = if left { cx - dx } else { cx + dx };
+                    let py = if top { cy - dy } else { cy + dy };
+                    self.set_pixel(px, py, color);
+                }
+            }
+        }
+    }
+
+    /// Nearest-neighbor blit of packed RGBA pixels. Used for inline SVG in every build
+    /// and for decoded raster images when `--features visual` is on.
+    pub fn blit_rgba_scaled(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+    ) {
+        if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 {
+            return;
+        }
+        let expected = (src_w as usize)
+            .saturating_mul(src_h as usize)
+            .saturating_mul(4);
+        if rgba.len() < expected {
+            return;
+        }
+        for dy in 0..dst_h {
+            let sy = ((dy as u32) * src_h / dst_h as u32).min(src_h - 1);
+            for dx in 0..dst_w {
+                let sx = ((dx as u32) * src_w / dst_w as u32).min(src_w - 1);
+                let idx = ((sy * src_w + sx) * 4) as usize;
+                let color = Color {
+                    r: rgba[idx],
+                    g: rgba[idx + 1],
+                    b: rgba[idx + 2],
+                    a: rgba[idx + 3],
+                };
+                self.set_pixel(dst_x + dx, dst_y + dy, color);
+            }
+        }
+    }
+
     /// Draw a line from `(x0, y0)` to `(x1, y1)` using Bresenham's algorithm.
     pub fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: Color) {
         if color.a == 0 {
