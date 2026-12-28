@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
 use std::slice;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bareweb_dom::{ComputedStyle, Document, NodeId, NodeKind};
+use bareweb_dom::{apply_styles_with_compiled, CompiledStylesheet, ComputedStyle, Document, NodeId, NodeKind};
 use bareweb_net::{HttpClient, NetError, Url};
 
 use crate::ffi::{
@@ -117,6 +118,9 @@ pub struct HostState {
     pub max_console_entries: usize,
     pub max_scripts: usize,
     pub max_script_bytes: usize,
+    pub style_sheets: *const Vec<Arc<CompiledStylesheet>>,
+    pub style_viewport_w: f32,
+    pub styles_dirty: *mut bool,
 }
 
 pub struct HostGuard {
@@ -303,6 +307,22 @@ extern "C" fn native_dispatch(
             return bw_undefined();
         }
         let state = &mut *ptr;
+        if matches!(
+            magic,
+            OP_SET_ATTR
+                | OP_REMOVE_ATTR
+                | OP_SET_TEXT
+                | OP_SET_INNER_HTML
+                | OP_APPEND_CHILD
+                | OP_REMOVE_CHILD
+                | OP_REMOVE_NODE
+                | OP_INSERT_BEFORE
+                | OP_REPLACE_CHILD
+                | OP_ATTACH_SHADOW
+        ) && !state.styles_dirty.is_null()
+        {
+            *state.styles_dirty = true;
+        }
         let args = if argc > 0 && !argv.is_null() {
             slice::from_raw_parts(argv, argc as usize)
         } else {
@@ -364,6 +384,16 @@ extern "C" fn native_dispatch(
                 js_str(ctx, &json)
             }
             OP_GET_COMPUTED_STYLE => {
+                if !state.styles_dirty.is_null()
+                    && *state.styles_dirty
+                    && !state.style_sheets.is_null()
+                {
+                    let sheets = &*state.style_sheets;
+                    let refs: Vec<&CompiledStylesheet> =
+                        sheets.iter().map(|s| s.as_ref()).collect();
+                    apply_styles_with_compiled(&mut *state.doc, &refs, state.style_viewport_w);
+                    *state.styles_dirty = false;
+                }
                 let prop = js_to_string_lossy(ctx, arg(args, 1)).to_ascii_lowercase();
                 let value = node_id_arg(ctx, args, 0)
                     .and_then(|id| (*state.doc).get(id).and_then(|n| n.computed()))

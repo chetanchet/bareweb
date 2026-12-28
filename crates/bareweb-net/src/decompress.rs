@@ -164,9 +164,10 @@ fn inflate_zlib(input: &[u8], window_bits: c_int, max_bytes: usize) -> Result<Ve
 }
 
 fn inflate_loop(stream: &mut ZStream, input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
+    let initial_cap = input.len().saturating_mul(2).min(max_bytes).max(4096);
+    let mut output = Vec::with_capacity(initial_cap);
     let mut in_off = 0usize;
-    let mut chunk = vec![0u8; 16 * 1024];
+    let mut chunk = [0u8; 16 * 1024];
 
     loop {
         if stream.avail_in == 0 && in_off < input.len() {
@@ -229,10 +230,11 @@ fn brotli_decompress(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
 }
 
 fn brotli_loop(state: *mut BrotliDecoderState, input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
+    let initial_cap = input.len().saturating_mul(2).min(max_bytes).max(4096);
+    let mut output = Vec::with_capacity(initial_cap);
     let mut next_in = input.as_ptr();
     let mut available_in = input.len();
-    let mut chunk = vec![0u8; 16 * 1024];
+    let mut chunk = [0u8; 16 * 1024];
 
     loop {
         let mut next_out = chunk.as_mut_ptr();

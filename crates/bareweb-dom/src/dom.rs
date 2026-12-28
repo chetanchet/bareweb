@@ -146,6 +146,23 @@ impl Document {
         }
     }
 
+    /// Creates a document with pre-allocated arena capacity to reduce reallocations while parsing.
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut nodes = Vec::with_capacity(capacity.max(1));
+        let root_id = NodeId(0);
+        nodes.push(Node {
+            id: root_id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Document,
+            shadow_root: None,
+        });
+        Self {
+            nodes,
+            root: root_id,
+        }
+    }
+
     /// Inserts a new node into the arena, attaching it as a child of `parent` if given.
     pub fn add_node(&mut self, parent: Option<NodeId>, kind: NodeKind) -> NodeId {
         let id = NodeId(self.nodes.len());
@@ -1011,6 +1028,13 @@ impl Document {
     }
 
     /// Convenience helper returning all element nodes with the given tag name (case-insensitive).
+    /// Returns true if any element node in the arena has the given lowercase tag name.
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.tag().map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false))
+    }
+
     pub fn find_all_by_tag(&self, tag: &str) -> Vec<NodeId> {
         let target = tag.to_ascii_lowercase();
         self.find_all(|n| n.tag() == Some(target.as_str()))

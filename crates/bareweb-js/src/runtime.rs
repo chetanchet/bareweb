@@ -1,8 +1,9 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bareweb_dom::{Document, NodeId, NodeKind};
+use bareweb_dom::{CompiledStylesheet, Document, NodeId, NodeKind};
 use bareweb_net::{HttpClient, NetError, Url};
 
 use crate::ffi::{
@@ -39,6 +40,9 @@ pub struct JsRuntime {
     stats: JsStats,
     ready_state: String,
     page_start: Instant,
+    style_sheets: Vec<Arc<CompiledStylesheet>>,
+    style_viewport_w: f32,
+    styles_dirty: bool,
 }
 
 impl JsRuntime {
@@ -80,10 +84,30 @@ impl JsRuntime {
                 stats: JsStats::default(),
                 ready_state: "loading".to_string(),
                 page_start: Instant::now(),
+                style_sheets: Vec::new(),
+                style_viewport_w: 1024.0,
+                styles_dirty: false,
             };
             runtime.init_context()?;
             Ok(runtime)
         }
+    }
+
+    /// Provide compiled stylesheets so `getComputedStyle()` can cascade lazily on demand.
+    pub fn set_compiled_stylesheets(
+        &mut self,
+        sheets: Vec<Arc<CompiledStylesheet>>,
+        viewport_w: f32,
+        dirty: bool,
+    ) {
+        self.style_sheets = sheets;
+        self.style_viewport_w = viewport_w;
+        self.styles_dirty = dirty;
+    }
+
+    /// Returns true if DOM mutations (or initial deferred styling) require a CSS cascade.
+    pub fn styles_dirty(&self) -> bool {
+        self.styles_dirty
     }
 
     /// Creates a fresh clean JS realm (used on navigation so pages cannot leak globals/listeners).
@@ -96,6 +120,8 @@ impl JsRuntime {
         self.stats = JsStats::default();
         self.ready_state = "loading".to_string();
         self.page_start = Instant::now();
+        self.style_sheets.clear();
+        self.styles_dirty = false;
         self.init_context()
     }
 
@@ -209,6 +235,9 @@ impl JsRuntime {
                 max_console_entries: self.config.max_console_entries,
                 max_scripts: self.config.max_scripts,
                 max_script_bytes: self.config.max_script_bytes,
+                style_sheets: &self.style_sheets as *const Vec<Arc<CompiledStylesheet>>,
+                style_viewport_w: self.style_viewport_w,
+                styles_dirty: &mut self.styles_dirty as *mut bool,
             },
         )
     }
