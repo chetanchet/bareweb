@@ -1097,7 +1097,7 @@ fn computed_style_value(style: &ComputedStyle, prop: &str) -> String {
                 "visible".into()
             }
         }
-        "opacity" => "1".into(),
+        "opacity" => format!("{}", style.opacity),
         _ => String::new(),
     }
 }

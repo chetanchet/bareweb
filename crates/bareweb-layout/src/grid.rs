@@ -1,9 +1,8 @@
 //! CSS Grid formatting: track sizing (`px`, `%`, `fr`, `auto`, `repeat`, `minmax`)
 //! and auto-placement of children into rows and columns.
 
-use bareweb_dom::{ComputedStyle, NodeId, NodeKind};
+use bareweb_dom::{ComputedStyle, GridColumn, NodeId, NodeKind, TrackPiece, TrackRepeat, TrackSize};
 
-use crate::extra_css::{ExtraStyle, TrackPiece, TrackRepeat, TrackSize};
 use crate::layout::{derive_text_style, is_skipped_element, Layouter, TextStyle};
 
 pub(crate) fn layout_grid(
@@ -15,7 +14,6 @@ pub(crate) fn layout_grid(
     inner_y: &mut i32,
     style: &TextStyle,
 ) {
-    let extra = layouter.extra.get(node_id);
     let col_gap = computed.column_gap.round().max(0.0) as i32;
     let row_gap = computed.row_gap.round().max(0.0) as i32;
 
@@ -24,7 +22,7 @@ pub(crate) fn layout_grid(
         return;
     }
 
-    let mut tracks = expand_tracks(&extra, content_w, col_gap, children.len());
+    let mut tracks = expand_tracks(computed, content_w, col_gap, children.len());
     if tracks.is_empty() {
         tracks.push(TrackSize::Auto);
     }
@@ -145,8 +143,7 @@ fn collect_grid_items(layouter: &mut Layouter<'_>, parent: NodeId) -> Vec<NodeId
                 if is_skipped_element(tag, computed) {
                     continue;
                 }
-                let extra = layouter.extra.get(child);
-                if extra.position.is_out_of_flow() {
+                if computed.position.is_out_of_flow() {
                     layouter.defer_out_of_flow(child);
                     continue;
                 }
@@ -154,7 +151,17 @@ fn collect_grid_items(layouter: &mut Layouter<'_>, parent: NodeId) -> Vec<NodeId
             }
         }
     }
-    out
+    let mut indexed: Vec<(usize, NodeId)> = out.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(src, id)| {
+        let order = layouter
+            .doc
+            .get(*id)
+            .and_then(|n| n.computed())
+            .map(|c| c.order)
+            .unwrap_or(0);
+        (order, *src)
+    });
+    indexed.into_iter().map(|(_, id)| id).collect()
 }
 
 struct Placed {
@@ -171,13 +178,14 @@ fn place_items(layouter: &Layouter<'_>, children: &[NodeId], col_count: usize) -
     let mut cursor_col = 0usize;
 
     for &child in children {
-        let extra = if layouter.doc.tag(child).is_some() {
-            layouter.extra.get(child)
-        } else {
-            ExtraStyle::default()
-        };
-        let mut span = extra.grid_column.span.unwrap_or(1) as usize;
-        if let (Some(start), Some(end)) = (extra.grid_column.start, extra.grid_column.end) {
+        let grid_column = layouter
+            .doc
+            .get(child)
+            .and_then(|n| n.computed())
+            .map(|c| c.grid_column.clone())
+            .unwrap_or_else(GridColumn::default);
+        let mut span = grid_column.span.unwrap_or(1) as usize;
+        if let (Some(start), Some(end)) = (grid_column.start, grid_column.end) {
             if end > start {
                 span = (end - start) as usize;
             }
@@ -186,7 +194,7 @@ fn place_items(layouter: &Layouter<'_>, children: &[NodeId], col_count: usize) -
 
         let mut row;
         let mut col;
-        if let Some(start) = extra.grid_column.start {
+        if let Some(start) = grid_column.start {
             col = if start > 0 {
                 (start as usize - 1).min(col_count - 1)
             } else {
@@ -259,14 +267,14 @@ fn next_free_row(occupied: &[Vec<bool>], col: usize, span: usize, col_count: usi
     }
 }
 
-fn expand_tracks(extra: &ExtraStyle, content_w: i32, gap: i32, child_count: usize) -> Vec<TrackSize> {
-    if extra.grid_template_columns.is_empty() {
+fn expand_tracks(computed: &ComputedStyle, content_w: i32, gap: i32, child_count: usize) -> Vec<TrackSize> {
+    if computed.grid_template_columns.is_empty() {
         // Default: one column per item if few items, otherwise a single auto column stack.
         let _ = child_count;
         return vec![TrackSize::Auto];
     }
     let mut out = Vec::new();
-    for piece in &extra.grid_template_columns {
+    for piece in &computed.grid_template_columns {
         match piece {
             TrackPiece::Size(sz) => out.push(sz.clone()),
             TrackPiece::Repeat { kind, tracks } => {

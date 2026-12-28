@@ -285,7 +285,16 @@ fn handle_click(
 
 fn handle_key(session: &mut BrowserSession, state: &mut GuiState, key: GuiKey) -> Result<bool, String> {
     match key {
-        GuiKey::Quit => return Ok(true),
+        GuiKey::Quit => {
+            if state.url_focus {
+                state.url_draft.push('q');
+            } else if let Some(ed) = state.editor.as_mut() {
+                ed.insert('q');
+                commit_editor(session, ed);
+            } else {
+                return Ok(true);
+            }
+        }
         GuiKey::Escape => {
             state.url_focus = false;
             state.editor = None;
@@ -827,7 +836,7 @@ impl X11Gui {
                         let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy();
                         if let Some(ch) = s.chars().next() {
                             if ch == 'q' && key_ev.state == 0 {
-                                // plain q quits only when not editing
+                                return Ok(Some(GuiEvent::Key(GuiKey::Quit)));
                             }
                             return Ok(Some(GuiEvent::Key(GuiKey::Char(ch))));
                         }
