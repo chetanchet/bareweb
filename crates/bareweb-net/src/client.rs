@@ -64,6 +64,7 @@ pub struct HttpClient {
     pub stats: PrivacyStats,
     pool: Vec<PooledConn>,
     dns_cache: SharedDnsCache,
+    req_buf: String,
     /// Number of TCP/TLS handshakes performed by this client (for tests and diagnostics).
     pub connections_opened: usize,
 }
@@ -76,6 +77,7 @@ impl HttpClient {
             stats: PrivacyStats::default(),
             pool: Vec::new(),
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            req_buf: String::with_capacity(512),
             connections_opened: 0,
         }
     }
@@ -88,6 +90,11 @@ impl HttpClient {
     /// Replace this client's DNS cache with a shared cache.
     pub fn set_shared_dns_cache(&mut self, cache: SharedDnsCache) {
         self.dns_cache = cache;
+    }
+
+    /// Clone a handle to this client's shared DNS cache.
+    pub fn dns_cache(&self) -> SharedDnsCache {
+        Arc::clone(&self.dns_cache)
     }
 
     pub fn get(&mut self, url: &str) -> Result<Response> {
@@ -421,23 +428,26 @@ impl HttpClient {
             port: url.effective_port(),
         };
 
-        let mut req = String::with_capacity(256);
-        req.push_str(&format!(
+        use std::fmt::Write as _;
+        let mut req = std::mem::take(&mut self.req_buf);
+        req.clear();
+        let _ = write!(
+            req,
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.5\r\nAccept-Encoding: {}\r\nConnection: keep-alive\r\n",
             method,
             url.request_target(),
             url.host_header(),
             sanitize_header_value(&self.policy.user_agent),
             ACCEPT_ENCODING,
-        ));
+        );
         if self.policy.send_dnt_gpc {
             req.push_str("DNT: 1\r\nSec-GPC: 1\r\n");
         }
         if let Some(ref_val) = referer_header {
-            req.push_str(&format!("Referer: {}\r\n", sanitize_header_value(ref_val)));
+            let _ = write!(req, "Referer: {}\r\n", sanitize_header_value(ref_val));
         }
         if let Some(ck) = cookie_header {
-            req.push_str(&format!("Cookie: {}\r\n", sanitize_header_value(ck)));
+            let _ = write!(req, "Cookie: {}\r\n", sanitize_header_value(ck));
         }
         let mut has_content_length = false;
         for (k, v) in extra_headers {
@@ -451,15 +461,16 @@ impl HttpClient {
             if lk == "content-length" {
                 has_content_length = true;
             }
-            req.push_str(&format!(
+            let _ = write!(
+                req,
                 "{}: {}\r\n",
                 sanitize_header_value(k),
                 sanitize_header_value(v)
-            ));
+            );
         }
         if let Some(b) = body {
             if !has_content_length {
-                req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+                let _ = write!(req, "Content-Length: {}\r\n", b.len());
             }
         }
         req.push_str("\r\n");
@@ -472,7 +483,10 @@ impl HttpClient {
                 } else {
                     match self.open_connection(url, is_tls, timeout, &key) {
                         Ok(c) => (c, false),
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.req_buf = req;
+                            return Err(e);
+                        }
                     }
                 };
 
@@ -509,6 +523,7 @@ impl HttpClient {
                         }
                         self.pool.push(conn);
                     }
+                    self.req_buf = req;
                     return Ok(resp);
                 }
                 Err(e) => {
@@ -521,6 +536,7 @@ impl HttpClient {
             }
         }
 
+        self.req_buf = req;
         Err(last_err.unwrap_or_else(|| NetError::Http("HTTP request failed".into())))
     }
 

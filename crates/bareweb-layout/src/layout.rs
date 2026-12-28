@@ -76,7 +76,7 @@ pub enum RenderCommand {
         h: i32,
         src_w: u32,
         src_h: u32,
-        rgba: Vec<u8>,
+        rgba: std::sync::Arc<[u8]>,
     },
     FillRoundRect {
         x: i32,
@@ -2729,9 +2729,11 @@ fn apply_opacity_range(commands: &mut [RenderCommand], opacity: f32) {
             | RenderCommand::DrawLine { color, .. }
             | RenderCommand::DrawText { color, .. } => scale(color),
             RenderCommand::BlitImage { rgba, .. } => {
-                for px in rgba.chunks_exact_mut(4) {
+                let mut owned = rgba.to_vec();
+                for px in owned.chunks_exact_mut(4) {
                     px[3] = ((px[3] as f32) * factor).round().clamp(0.0, 255.0) as u8;
                 }
+                *rgba = std::sync::Arc::from(owned);
             }
         }
     }

@@ -79,13 +79,13 @@ pub fn parse_html(input: &str) -> Document {
                     }
                     continue;
                 }
-                let tag = input[tag_start..i].to_ascii_lowercase();
+                let tag = &input[tag_start..i];
                 if let Some(rel_end) = input[i..].find('>') {
                     pos = i + rel_end + 1;
                 } else {
                     pos = len;
                 }
-                close_tag(&mut stack, &tag);
+                close_tag(&mut stack, tag);
                 continue;
             }
 
@@ -188,7 +188,7 @@ fn parse_open_tag(input: &str, start: usize) -> (String, Vec<(String, String)>, 
     while i < len && is_tag_name_char(bytes[i]) {
         i += 1;
     }
-    let tag = input[name_start..i].to_ascii_lowercase();
+    let tag = lowercase_ascii_fast(&input[name_start..i]);
     let mut attrs: Vec<(String, String)> = Vec::new();
     let mut self_closing = false;
 
@@ -232,7 +232,7 @@ fn parse_open_tag(input: &str, start: usize) -> (String, Vec<(String, String)>, 
             }
             continue;
         }
-        let attr_name = input[attr_start..i].to_ascii_lowercase();
+        let attr_name = lowercase_ascii_fast(&input[attr_start..i]);
         self_closing = false;
 
         // Skip whitespace before '='
@@ -283,9 +283,18 @@ fn parse_open_tag(input: &str, start: usize) -> (String, Vec<(String, String)>, 
     (tag, attrs, self_closing, i)
 }
 
+#[inline]
+fn lowercase_ascii_fast(s: &str) -> String {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
 fn close_tag(stack: &mut Vec<(NodeId, String)>, tag: &str) {
     // Search upward for matching open tag.
-    if let Some(idx) = stack.iter().rposition(|(_, t)| t == tag) {
+    if let Some(idx) = stack.iter().rposition(|(_, t)| t.eq_ignore_ascii_case(tag)) {
         // Avoid closing across major table/document boundaries for stray tags inside malformed markup.
         stack.truncate(idx);
     }

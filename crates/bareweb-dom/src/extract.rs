@@ -302,23 +302,22 @@ fn extract_node(ctx: &mut ExtractCtx<'_>, id: NodeId) {
     if is_hidden_node(ctx.doc, id) {
         return;
     }
-    let Some(kind) = ctx.doc.get(id).map(|n| n.kind.clone()) else {
+    let Some(node) = ctx.doc.get(id) else {
         return;
     };
-    match kind {
+    match &node.kind {
         NodeKind::Document | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
-            let children = ctx.doc.children(id).to_vec();
-            for child in children {
+            for &child in ctx.doc.children(id) {
                 extract_node(ctx, child);
             }
         }
         NodeKind::Text(t) => {
             if ctx.in_pre {
-                ctx.text.push_str(&t);
-                ctx.md.push_str(&t);
+                ctx.text.push_str(t);
+                ctx.md.push_str(t);
             } else {
-                append_inline_text(ctx.text, &t);
-                append_inline_text(ctx.md, &t);
+                append_inline_text(ctx.text, t);
+                append_inline_text(ctx.md, t);
             }
         }
         NodeKind::Comment(_) => {}

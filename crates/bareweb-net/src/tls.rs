@@ -1,24 +1,28 @@
 //! Minimal, zero-dependency OpenSSL 3.x TLS client wrapper with STRICT
 //! certificate, hostname/IP, SNI, and TLS 1.2+ verification.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::unix::io::AsRawFd;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{NetError, Result};
 
 // Verified against OpenSSL 3.5.9 headers.
 const SSL_VERIFY_PEER: c_int = 0x01;
+const SSL_CTRL_SET_SESS_CACHE_MODE: c_int = 44;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+const SSL_SESS_CACHE_CLIENT: c_long = 0x0001;
 const TLSEXT_NAMETYPE_HOST_NAME: c_long = 0;
 const TLS1_2_VERSION: c_long = 0x0303;
 const X509_V_OK: c_long = 0;
 const X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: c_uint = 0x4;
+const MAX_CACHED_TLS_SESSIONS: usize = 32;
 
 const SSL_ERROR_SSL: c_int = 1;
 const SSL_ERROR_WANT_READ: c_int = 2;
@@ -36,6 +40,10 @@ struct SSL_CTX {
 }
 #[repr(C)]
 struct SSL {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct SSL_SESSION {
     _private: [u8; 0],
 }
 #[repr(C)]
@@ -64,6 +72,10 @@ extern "C" {
     fn SSL_new(ctx: *mut SSL_CTX) -> *mut SSL;
     fn SSL_free(ssl: *mut SSL);
     fn SSL_set_fd(ssl: *mut SSL, fd: c_int) -> c_int;
+    fn SSL_set_session(ssl: *mut SSL, session: *mut SSL_SESSION) -> c_int;
+    fn SSL_get1_session(ssl: *mut SSL) -> *mut SSL_SESSION;
+    fn SSL_SESSION_free(ses: *mut SSL_SESSION);
+    fn SSL_SESSION_is_resumable(s: *const SSL_SESSION) -> c_int;
     fn SSL_ctrl(
         ssl: *mut SSL,
         cmd: c_int,
@@ -104,6 +116,24 @@ struct SharedSslCtx(*mut SSL_CTX);
 unsafe impl Send for SharedSslCtx {}
 unsafe impl Sync for SharedSslCtx {}
 
+/// Owned OpenSSL session ticket handle for TLS session resumption.
+struct SharedSslSession(*mut SSL_SESSION);
+
+unsafe impl Send for SharedSslSession {}
+
+impl Drop for SharedSslSession {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { SSL_SESSION_free(self.0) };
+        }
+    }
+}
+
+fn tls_session_cache() -> &'static Mutex<HashMap<String, SharedSslSession>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SharedSslSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn shared_ssl_ctx() -> Result<*mut SSL_CTX> {
     static CTX: OnceLock<std::result::Result<SharedSslCtx, String>> = OnceLock::new();
     let res = CTX.get_or_init(|| unsafe {
@@ -131,6 +161,9 @@ fn shared_ssl_ctx() -> Result<*mut SSL_CTX> {
             SSL_CTX_free(ctx);
             return Err(err);
         }
+
+        // Enable client-side TLS session caching for faster reconnects.
+        let _ = SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_CLIENT, ptr::null_mut());
 
         // Load system trust store once.
         if SSL_CTX_set_default_verify_paths(ctx) != 1 {
@@ -228,6 +261,12 @@ pub fn connect(stream: TcpStream, host: &str) -> Result<TlsStream> {
             return Err(NetError::TlsError(last_openssl_error("SSL_set_fd")));
         }
 
+        if let Ok(cache) = tls_session_cache().lock() {
+            if let Some(sess) = cache.get(host) {
+                let _ = SSL_set_session(tls.ssl, sess.0);
+            }
+        }
+
         let ret = SSL_connect(tls.ssl);
         if ret != 1 {
             let verify_res = SSL_get_verify_result(tls.ssl);
@@ -255,6 +294,22 @@ pub fn connect(stream: TcpStream, host: &str) -> Result<TlsStream> {
                 host,
                 verify_error_string(verify_res)
             )));
+        }
+
+        let sess = SSL_get1_session(tls.ssl);
+        if !sess.is_null() {
+            if SSL_SESSION_is_resumable(sess) != 0 {
+                if let Ok(mut cache) = tls_session_cache().lock() {
+                    if cache.len() >= MAX_CACHED_TLS_SESSIONS && !cache.contains_key(host) {
+                        cache.clear();
+                    }
+                    cache.insert(host.to_string(), SharedSslSession(sess));
+                } else {
+                    SSL_SESSION_free(sess);
+                }
+            } else {
+                SSL_SESSION_free(sess);
+            }
         }
 
         Ok(tls)

@@ -43,6 +43,7 @@ pub struct JsRuntime {
     style_sheets: Vec<Arc<CompiledStylesheet>>,
     style_viewport_w: f32,
     styles_dirty: bool,
+    dirty_root: Option<NodeId>,
 }
 
 impl JsRuntime {
@@ -87,6 +88,7 @@ impl JsRuntime {
                 style_sheets: Vec::new(),
                 style_viewport_w: 1024.0,
                 styles_dirty: false,
+                dirty_root: None,
             };
             runtime.init_context()?;
             Ok(runtime)
@@ -103,11 +105,17 @@ impl JsRuntime {
         self.style_sheets = sheets;
         self.style_viewport_w = viewport_w;
         self.styles_dirty = dirty;
+        self.dirty_root = None;
     }
 
     /// Returns true if DOM mutations (or initial deferred styling) require a CSS cascade.
     pub fn styles_dirty(&self) -> bool {
         self.styles_dirty
+    }
+
+    /// Returns the lowest common dirty subtree root if incremental restyle is possible.
+    pub fn dirty_root(&self) -> Option<NodeId> {
+        self.dirty_root
     }
 
     /// Creates a fresh clean JS realm (used on navigation so pages cannot leak globals/listeners).
@@ -122,6 +130,7 @@ impl JsRuntime {
         self.page_start = Instant::now();
         self.style_sheets.clear();
         self.styles_dirty = false;
+        self.dirty_root = None;
         self.init_context()
     }
 
@@ -238,6 +247,7 @@ impl JsRuntime {
                 style_sheets: &self.style_sheets as *const Vec<Arc<CompiledStylesheet>>,
                 style_viewport_w: self.style_viewport_w,
                 styles_dirty: &mut self.styles_dirty as *mut bool,
+                dirty_root: &mut self.dirty_root as *mut Option<NodeId>,
             },
         )
     }

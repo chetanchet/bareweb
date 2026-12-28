@@ -119,3 +119,33 @@ These are general engine improvements, not fixture-specific shortcuts:
 - The local server speaks HTTP/1.1 and honors keep-alive, which is the normal mode for both engines.
 - Blood Browser crawl numbers above use `html --no-js` so the comparison is extraction throughput on static pages. `markdown` on this Blood Browser build was much slower on the same fixture set and is not the crawl baseline used here.
 - Re-run on quieter hardware if you need publication-grade variance; medians on this 4-vCPU VM were stable across the 5 timed runs.
+
+## Latest Optimization Pass (PRs #15–#18)
+
+After adding CSS Grid, tables, positioning, inline SVG, ES modules, Shadow DOM, and modern Web APIs, the following optimizations were applied (all keeping zero crates.io dependencies):
+
+- **Networking & TLS**: shared OpenSSL `SSL_CTX` + client TLS session resumption (`SSL_SESSION` cache, 32 hosts), bounded multi-host HTTP/1.1 keep-alive pool (`MAX_POOLED_CONNS = 16`), shared DNS cache, reusable `req_buf` with `std::fmt::Write`, stack-buffered gzip/deflate/brotli decompression, parallel external stylesheet fetching (up to 4 workers), and `OnceLock<HashSet>` suffix-walking tracker blocking.
+- **DOM & CSS**: boxed `ComputedStyle` inside `NodeKind::Element`, `Document::with_capacity` pre-allocation, tag-presence `u64` bitmask, O(1) `id_index` fast path, `CompiledStylesheet` indexed by rightmost selector with `u32` buckets, reusable traversal buffers, `Cow<str>` comment stripping, zero-alloc `eq_ignore_ascii_case` matching, incremental dirty-subtree restyle (`apply_styles_subtree`), and zero-clone `build_snapshot`.
+- **JS & Session**: lazy `JsRuntime::new()` and lazy realm reset on script-free pages, lazy on-demand CSS cascade on `getComputedStyle()`, `navigate_no_snapshot()` for `--screenshot`, zero-clone `history`, bounded `SharedStylesheetCache` storing `Arc<CompiledStylesheet>`, and `AtomicUsize` work-stealing in `dump_batch`.
+- **Rendering & JSON**: `Arc<[u8]>` image bitmaps (copy-on-write only for non-1.0 opacity), aligned `u32` slice fills in `fill_rect`, branchless PNG Sub filter peel, zero-fill-free reusable PNG/zlib scratch buffers, and `std::fmt::Write` in `json.rs`.
+
+### Measured on local HTTP/1.1 (1 warmup + 5-run median, stripped release build)
+
+| Workload | Baseline (`bbc7a44`) | After PRs #16–#18 | Speedup |
+|---|---:|---:|---:|
+| `heavy css+dom (compat)` (200 rules, 400+ nodes) | 9.71 ms | **5.00 ms** (min 4.75 ms) | **1.94×** |
+| `heavy css+dom (privacy)` | 6.03 ms | **5.36 ms** (min 4.96 ms) | **1.13×** |
+| `screenshot 1280x720` | 16.88 ms | **14.50 ms** (min 13.82 ms) | **1.16×** |
+| `jsdom 40 li (compat)` | 7.07 ms | **6.92 ms** (min 6.36 ms) | **1.02×** |
+| `article 20KB md (compat)` | — | **4.20 ms** (min 4.04 ms) | lazy JS |
+| `crawl 100p -j 1 (compat)` | — | **23.61 ms** (4,235 p/s) | matches privacy |
+| `crawl 100p -j 4 (compat)` | 98.73 ms | **51.15 ms** | **1.93×** |
+| `warm 100p md (compat)` (`--agent`) | — | **23.60 ms** (**4,237 p/s**) | — |
+| `warm 100p md (privacy)` (`--agent`) | — | **25.28 ms** (**3,955 p/s**) | — |
+
+### Binary size audit (`target/release/bareweb`)
+
+- Total stripped size: **2,961,224 bytes (2.96 MB)** (`text`: 2,900,015 B, `data`: 57,800 B, `bss`: 1,968 B).
+  - `.rodata`: ~757 KB (QuickJS Unicode tables, `bootstrap.bc`, tracker list, bitmap font)
+  - `.text`: ~2.06 MB (QuickJS VM + Rust crates compiled at `opt-level = 3`, LTO)
+
