@@ -396,6 +396,7 @@ pub struct BrowserSession {
     pub stylesheets_skipped: usize,
     stylesheet_cache: SharedStylesheetCache,
     current_compiled_sheets: Vec<Arc<CompiledStylesheet>>,
+    js_reset_pending: bool,
 }
 
 impl BrowserSession {
@@ -433,6 +434,7 @@ impl BrowserSession {
             stylesheets_skipped: 0,
             stylesheet_cache: Arc::new(Mutex::new(HashMap::new())),
             current_compiled_sheets: Vec::new(),
+            js_reset_pending: false,
         }
     }
 
@@ -723,6 +725,15 @@ impl BrowserSession {
     pub fn eval_js(&mut self, code: &str) -> Result<String, AgentError> {
         let base_url = self.effective_base_url();
         let js = self.js.as_mut().ok_or(AgentError::Js(JsError::Disabled))?;
+        if self.js_reset_pending {
+            js.reset().map_err(AgentError::Js)?;
+            self.js_reset_pending = false;
+            js.set_compiled_stylesheets(
+                self.current_compiled_sheets.clone(),
+                self.viewport.0 as f32,
+                false,
+            );
+        }
         let doc = self.doc.as_mut().ok_or(AgentError::NoDocument)?;
         let res = js.eval(doc, &mut self.client, &base_url, code);
         self.refresh_view();
@@ -746,6 +757,9 @@ impl BrowserSession {
 
     /// Wait up to `max_wait_ms` (capped at 2000 ms) for due JS timers and flush them.
     pub fn wait_timers(&mut self, max_wait_ms: u64) -> Result<usize, AgentError> {
+        if self.js_reset_pending {
+            return Ok(0);
+        }
         let capped = max_wait_ms.min(2000);
         let base_url = self.effective_base_url();
         let js = self.js.as_mut().ok_or(AgentError::Js(JsError::Disabled))?;
@@ -757,6 +771,9 @@ impl BrowserSession {
 
     /// Returns whether the JS runtime currently has pending timers.
     pub fn has_pending_timers(&self) -> bool {
+        if self.js_reset_pending {
+            return false;
+        }
         self.js
             .as_ref()
             .map(|js| js.has_pending_timers())
@@ -1022,6 +1039,7 @@ impl BrowserSession {
         self.apply_parsed(
             doc,
             &url,
+            Some(&base_url),
             status,
             is_tls,
             was_upgraded_https,
@@ -1044,6 +1062,7 @@ impl BrowserSession {
         self.apply_parsed(
             doc,
             &entry.url,
+            None,
             entry.status,
             entry.is_tls,
             entry.was_upgraded_https,
@@ -1057,6 +1076,7 @@ impl BrowserSession {
         &mut self,
         mut doc: Document,
         url: &str,
+        initial_base_url: Option<&str>,
         status: u16,
         is_tls: bool,
         was_upgraded_https: bool,
@@ -1066,25 +1086,43 @@ impl BrowserSession {
         let css_refs: Vec<&CompiledStylesheet> =
             compiled_sheets.iter().map(|s| s.as_ref()).collect();
         let viewport_w = self.viewport.0 as f32;
-        apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
+        let base_url = match initial_base_url {
+            Some(b) => b.to_string(),
+            None => doc
+                .base_url()
+                .map(|b| resolve_url(url, &b))
+                .unwrap_or_else(|| url.to_string()),
+        };
 
-        let base_url = doc
-            .base_url()
-            .map(|b| resolve_url(url, &b))
-            .unwrap_or_else(|| url.to_string());
-
+        let has_scripts = doc.has_tag("script");
+        let mut ran_js = false;
+        let mut needs_style = true;
         if let Some(js) = self.js.as_mut() {
-            if js.reset().is_ok() {
-                js.execute_page_scripts(&mut doc, &mut self.client, &base_url);
-                js.flush_timers(&mut doc, &mut self.client, &base_url, 100);
-                apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
+            if has_scripts {
+                if js.reset().is_ok() {
+                    ran_js = true;
+                    self.js_reset_pending = false;
+                    js.set_compiled_stylesheets(compiled_sheets.clone(), viewport_w, true);
+                    js.execute_page_scripts(&mut doc, &mut self.client, &base_url);
+                    js.flush_timers(&mut doc, &mut self.client, &base_url, 100);
+                    needs_style = js.styles_dirty();
+                }
+            } else {
+                self.js_reset_pending = true;
             }
         }
 
-        let effective_base = doc
-            .base_url()
-            .map(|b| resolve_url(url, &b))
-            .unwrap_or_else(|| url.to_string());
+        if needs_style {
+            apply_styles_with_compiled(&mut doc, &css_refs, viewport_w);
+        }
+
+        let effective_base = if ran_js {
+            doc.base_url()
+                .map(|b| resolve_url(url, &b))
+                .unwrap_or_else(|| url.to_string())
+        } else {
+            base_url
+        };
         let snapshot = build_snapshot(&doc, &effective_base);
 
         self.current_url = url.to_string();

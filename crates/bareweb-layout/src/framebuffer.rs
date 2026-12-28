@@ -143,15 +143,22 @@ impl Framebuffer {
         }
 
         if color.a == 255 {
-            let pixel = [color.r, color.g, color.b, 255];
+            let word = u32::from_ne_bytes([color.r, color.g, color.b, 255]);
             let w_usize = self.width as usize;
             let x0u = x0 as usize;
             let x1u = x1 as usize;
-            for py in y0..y1 {
-                let row_start = ((py as usize) * w_usize + x0u) * 4;
-                let row_end = ((py as usize) * w_usize + x1u) * 4;
-                for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&pixel);
+            if x0u == 0 && x1u == w_usize {
+                let start = (y0 as usize) * w_usize * 4;
+                let end = (y1 as usize) * w_usize * 4;
+                let (_, words, _) = unsafe { self.pixels[start..end].align_to_mut::<u32>() };
+                words.fill(word);
+            } else {
+                for py in y0..y1 {
+                    let row_start = ((py as usize) * w_usize + x0u) * 4;
+                    let row_end = ((py as usize) * w_usize + x1u) * 4;
+                    let (_, words, _) =
+                        unsafe { self.pixels[row_start..row_end].align_to_mut::<u32>() };
+                    words.fill(word);
                 }
             }
         } else {

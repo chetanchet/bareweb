@@ -1880,6 +1880,7 @@ pub fn apply_styles_with_compiled(
     let mut seen: Vec<u32> = vec![0; max_rules];
     let mut stamp: u32 = 0;
     let mut candidates: Vec<usize> = Vec::with_capacity(32);
+    let mut children: Vec<NodeId> = Vec::with_capacity(16);
 
     // Walk tree top-down iteratively so children inherit computed styles from parents.
     let root_style = ComputedStyle::default();
@@ -2012,9 +2013,10 @@ pub fn apply_styles_with_compiled(
             **computed = style.clone();
         }
 
-        let mut children: Vec<NodeId> = doc.children(node_id).to_vec();
+        children.clear();
+        children.extend_from_slice(doc.children(node_id));
         if let Some(sr) = doc.open_shadow_root(node_id) {
-            children.extend(doc.children(sr).iter().copied());
+            children.extend_from_slice(doc.children(sr));
         }
         let n = children.len();
         if n > 0 {

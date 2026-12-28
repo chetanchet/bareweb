@@ -1159,3 +1159,32 @@ fn module_loader_blocks_data_to_file_and_enforces_max_scripts() {
         "expected imported module to be blocked once max_scripts=1 reached, got {stats2:?}"
     );
 }
+
+#[test]
+fn lazy_computed_style_cascades_on_demand_and_tracks_dirty() {
+    let mut rt = JsRuntime::new(JsConfig::default()).expect("init js runtime");
+    let mut client = make_client(true);
+    let mut doc = parse_html(
+        r#"<html><head><style>.box { display: flex; } .hide { display: none; }</style></head>
+        <body>
+          <div id="b" class="box">hi</div>
+          <p id="before"></p>
+          <p id="after"></p>
+          <script>
+            const b = document.getElementById("b");
+            document.getElementById("before").textContent = getComputedStyle(b).display;
+            b.className = "hide";
+            document.getElementById("after").textContent = getComputedStyle(b).display;
+          </script>
+        </body></html>"#,
+    );
+    rt.set_compiled_stylesheets(Vec::new(), 1024.0, true);
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.org/");
+    assert_eq!(stats.scripts_failed, 0, "stats={stats:?}");
+    let before = doc.text_content(doc.get_element_by_id_within(doc.root, "before").unwrap());
+    let after = doc.text_content(doc.get_element_by_id_within(doc.root, "after").unwrap());
+    assert_eq!(before, "flex");
+    assert_eq!(after, "none");
+    // Final mutation was writing #after textContent, so styles_dirty should be true again.
+    assert!(rt.styles_dirty());
+}

@@ -4,7 +4,7 @@ use crate::dom::{Document, NodeId, NodeKind};
 /// Parses an HTML document into a compact arena-based [`Document`].
 /// Never panics on malformed HTML, truncated tags, invalid entities, or deep nesting.
 pub fn parse_html(input: &str) -> Document {
-    let mut doc = Document::new();
+    let mut doc = Document::with_capacity((input.len() / 32).clamp(16, 8192));
     let mut stack: Vec<(NodeId, String)> = Vec::new();
     let bytes = input.as_bytes();
     let len = bytes.len();
