@@ -26,9 +26,11 @@ fn read_json_line(stdout: &mut impl BufRead) -> String {
 #[test]
 fn mcp_cli_stdio_privacy_and_compat_handshake() {
     for (args, expect_js) in [
-        (&["mcp"][..], false),
+        (&["mcp"][..], true),
         (&["mcp", "--profile", "compat"][..], true),
+        (&["mcp", "--profile", "privacy"][..], false),
         (&["--profile", "privacy", "mcp", "--no-js"][..], false),
+        (&["mcp", "--no-js"][..], false),
     ] {
         let mut child = spawn_mcp(args);
         let mut stdin = child.stdin.take().unwrap();

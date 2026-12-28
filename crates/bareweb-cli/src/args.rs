@@ -80,11 +80,12 @@ pub struct Options {
     pub js_mem_mb: usize,
     pub js_timeout_ms: u64,
     pub jobs: usize,
+    pub screenshot_chrome: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self::for_profile(RuntimeProfile::Privacy)
+        Self::for_profile(RuntimeProfile::Compat)
     }
 }
 
@@ -108,6 +109,7 @@ impl Options {
             js_mem_mb: DEFAULT_JS_MEM_MB,
             js_timeout_ms: DEFAULT_JS_TIMEOUT_MS,
             jobs: 1,
+            screenshot_chrome: false,
         }
     }
 }
@@ -156,7 +158,7 @@ where
 {
     let args: Vec<String> = iter.into_iter().map(Into::into).collect();
     let mut opts = Options::default();
-    let mut profile = RuntimeProfile::Privacy;
+    let mut profile = RuntimeProfile::Compat;
     let mut js_override: Option<bool> = None;
     let mut block_override: Option<bool> = None;
     let mut allow_http_override: Option<bool> = None;
@@ -193,6 +195,7 @@ where
             }
             "--headless" => opts.headless = true,
             "--gui" => opts.gui = true,
+            "--chrome" => opts.screenshot_chrome = true,
             "--allow-http" => allow_http_override = Some(true),
             "--https-only" => allow_http_override = Some(false),
             "--no-block" => block_override = Some(false),
@@ -533,9 +536,10 @@ MODES:
   --headless               Run without interactive UI (implied by headless modes below)
   --dump [FORMAT] <url>... Fetch one or more URLs and print text|markdown|json|agent|links
   -j, --jobs <N>           Parallel page workers for multi-URL --dump (1..=64, default 1)
-  --screenshot <path> <url> Render page with chrome bar to .png or .ppm
+  --screenshot <path> <url> Render the page viewport to .png or .ppm (no chrome bar)
                            Default build: 8x16 bitmap font and [img: alt] placeholders
                            --features visual build: system fonts + decoded PNG/JPEG images
+  --chrome                 Include the top URL/TLS/blk chrome bar in --screenshot output
   --agent                  Run JSON-RPC AI-agent loop over stdin/stdout
   --serve <addr>           Run loopback-only HTTP JSON control server for AI agents
   --token <tok>            Require Authorization: Bearer <tok> for --serve
@@ -543,16 +547,16 @@ MODES:
                            stdout is reserved for JSON-RPC; diagnostics go to stderr
 
 PROFILE & PRIVACY OPTIONS:
-  --profile privacy|compat Runtime profile (default: privacy)
-                           privacy: HTTPS-only, tracker blocking, DNT/GPC, JS off
+  --profile privacy|compat Runtime profile (default: compat)
                            compat: JS on, compatible UA/headers, relaxed privacy blocks
-  --allow-http             Allow plain HTTP for non-localhost hosts (privacy default: off)
+                           privacy: HTTPS-only, tracker blocking, DNT/GPC, JS off
+  --allow-http             Allow plain HTTP for non-localhost hosts (compat default: on)
   --https-only             Force HTTPS-only even in --profile compat
   --no-block               Disable built-in tracker/ad/telemetry blocking
   --block                  Enable tracker/ad/telemetry blocking (privacy default: ON)
   --blocklist <file>       Load additional hosts/domains to block
   --no-css                 Skip fetching external <link rel=\"stylesheet\"> files
-  --js                     Enable sandboxed QuickJS-ng engine (privacy default: OFF)
+  --js                     Enable sandboxed QuickJS-ng engine (compat default: ON)
   --no-js                  Disable JavaScript even in --profile compat
   --js-mem <mb>            QuickJS-ng memory limit in MB (default: 16)
   --js-timeout <ms>        QuickJS-ng per-turn timeout in ms (default: 2000)
@@ -634,7 +638,8 @@ mod tests {
         );
         assert!(cfg.options.allow_http);
         assert!(!cfg.options.block_trackers);
-        assert_eq!(cfg.options.profile, RuntimeProfile::Privacy);
+        assert_eq!(cfg.options.profile, RuntimeProfile::Compat);
+        assert!(!cfg.options.screenshot_chrome);
         assert_eq!(cfg.options.timeout_secs, 5);
         assert_eq!(cfg.options.max_bytes, 1024);
     }
@@ -703,7 +708,7 @@ mod tests {
     fn parse_js_flags_and_defaults() {
         let default_cfg =
             parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
-        assert!(!default_cfg.options.enable_js);
+        assert!(default_cfg.options.enable_js);
         assert_eq!(default_cfg.options.js_mem_mb, DEFAULT_JS_MEM_MB);
         assert_eq!(default_cfg.options.js_timeout_ms, DEFAULT_JS_TIMEOUT_MS);
 
@@ -749,10 +754,16 @@ mod tests {
     fn parse_profile_privacy_and_compat_with_overrides() {
         let default_cfg =
             parse_args(["--headless", "--dump", "text", "https://example.com"]).unwrap();
-        assert_eq!(default_cfg.options.profile, RuntimeProfile::Privacy);
-        assert!(!default_cfg.options.enable_js);
-        assert!(!default_cfg.options.allow_http);
-        assert!(default_cfg.options.block_trackers);
+        assert_eq!(default_cfg.options.profile, RuntimeProfile::Compat);
+        assert!(default_cfg.options.enable_js);
+        assert!(default_cfg.options.allow_http);
+        assert!(!default_cfg.options.block_trackers);
+
+        let privacy = parse_args(["--profile", "privacy", "--headless", "--agent"]).unwrap();
+        assert_eq!(privacy.options.profile, RuntimeProfile::Privacy);
+        assert!(!privacy.options.enable_js);
+        assert!(!privacy.options.allow_http);
+        assert!(privacy.options.block_trackers);
 
         let compat = parse_args(["--profile", "compat", "--headless", "--agent"]).unwrap();
         assert_eq!(compat.options.profile, RuntimeProfile::Compat);
@@ -794,8 +805,13 @@ mod tests {
         let cfg = parse_args(["mcp"]).unwrap();
         assert_eq!(cfg.mode, Mode::Mcp);
         assert!(cfg.options.headless);
-        assert_eq!(cfg.options.profile, RuntimeProfile::Privacy);
-        assert!(!cfg.options.enable_js);
+        assert_eq!(cfg.options.profile, RuntimeProfile::Compat);
+        assert!(cfg.options.enable_js);
+
+        let privacy = parse_args(["mcp", "--profile", "privacy"]).unwrap();
+        assert_eq!(privacy.mode, Mode::Mcp);
+        assert_eq!(privacy.options.profile, RuntimeProfile::Privacy);
+        assert!(!privacy.options.enable_js);
 
         let compat = parse_args(["mcp", "--profile", "compat"]).unwrap();
         assert_eq!(compat.mode, Mode::Mcp);
@@ -807,8 +823,17 @@ mod tests {
         assert_eq!(flags_first.options.profile, RuntimeProfile::Compat);
         assert!(!flags_first.options.enable_js);
 
-        let privacy_js = parse_args(["mcp", "--js", "--viewport", "800x600"]).unwrap();
+        let privacy_js = parse_args([
+            "mcp",
+            "--profile",
+            "privacy",
+            "--js",
+            "--viewport",
+            "800x600",
+        ])
+        .unwrap();
         assert_eq!(privacy_js.mode, Mode::Mcp);
+        assert_eq!(privacy_js.options.profile, RuntimeProfile::Privacy);
         assert!(privacy_js.options.enable_js);
         assert_eq!(
             (privacy_js.options.viewport_w, privacy_js.options.viewport_h),
@@ -846,5 +871,68 @@ mod tests {
         assert!(parse_args(["--dump", "text", "-j", "0", "https://x"]).is_err());
         assert!(parse_args(["--dump", "markdown"]).is_err());
         assert!(usage_text().contains("-j, --jobs"));
+    }
+
+    #[test]
+    fn default_cli_args_use_compat_and_privacy_profile_disables_js() {
+        let default_cfg = parse_args(["https://example.com"]).unwrap();
+        assert_eq!(default_cfg.options.profile, RuntimeProfile::Compat);
+        assert!(default_cfg.options.enable_js);
+        assert!(default_cfg.options.allow_http);
+        assert!(!default_cfg.options.block_trackers);
+
+        let screenshot = parse_args(["--screenshot", "out.png", "https://example.com"]).unwrap();
+        assert_eq!(screenshot.options.profile, RuntimeProfile::Compat);
+        assert!(screenshot.options.enable_js);
+        assert!(!screenshot.options.screenshot_chrome);
+
+        let privacy = parse_args(["--profile", "privacy", "https://example.com"]).unwrap();
+        assert_eq!(privacy.options.profile, RuntimeProfile::Privacy);
+        assert!(!privacy.options.enable_js);
+        assert!(privacy.options.block_trackers);
+        assert!(!privacy.options.allow_http);
+
+        let privacy_overrides = parse_args([
+            "--profile",
+            "privacy",
+            "--js",
+            "--no-block",
+            "--allow-http",
+            "http://example.com",
+        ])
+        .unwrap();
+        assert_eq!(privacy_overrides.options.profile, RuntimeProfile::Privacy);
+        assert!(privacy_overrides.options.enable_js);
+        assert!(!privacy_overrides.options.block_trackers);
+        assert!(privacy_overrides.options.allow_http);
+
+        let compat_overrides =
+            parse_args(["--no-js", "--block", "--https-only", "https://example.com"]).unwrap();
+        assert_eq!(compat_overrides.options.profile, RuntimeProfile::Compat);
+        assert!(!compat_overrides.options.enable_js);
+        assert!(compat_overrides.options.block_trackers);
+        assert!(!compat_overrides.options.allow_http);
+
+        assert!(usage_text().contains("default: compat"));
+        assert!(usage_text().contains("--chrome"));
+        assert!(usage_text().contains("--no-js"));
+        assert!(usage_text().contains("--block"));
+    }
+
+    #[test]
+    fn parse_screenshot_chrome_flag() {
+        let clean = parse_args(["--screenshot", "out.png", "https://example.com"]).unwrap();
+        assert!(!clean.options.screenshot_chrome);
+
+        let with_chrome =
+            parse_args(["--chrome", "--screenshot", "out.png", "https://example.com"]).unwrap();
+        assert!(with_chrome.options.screenshot_chrome);
+        assert_eq!(
+            with_chrome.mode,
+            Mode::Screenshot {
+                out_path: "out.png".to_string(),
+                url: "https://example.com".to_string()
+            }
+        );
     }
 }
