@@ -13,9 +13,10 @@ pub use protocol::{
     run_http_server_with_options, run_stdio_loop, MAX_HTTP_BODY_BYTES,
 };
 pub use session::{
-    read_rss_kb, AgentError, BrowserSession, HistoryEntry, SessionConfig, SessionStats,
+    read_rss_kb, AgentError, BrowserSession, CachedStylesheet, HistoryEntry, SessionConfig,
+    SessionStats, SharedStylesheetCache,
 };
-pub use bareweb_net::RuntimeProfile;
+pub use bareweb_net::{RuntimeProfile, SharedDnsCache};
 
 #[cfg(test)]
 mod tests;

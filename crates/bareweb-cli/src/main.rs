@@ -19,9 +19,14 @@ use render::{format_dump, format_stats, save_screenshot};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn build_session(opts: &Options) -> Result<BrowserSession, String> {
+    build_session_with_history(opts, true)
+}
+
+fn build_session_with_history(opts: &Options, keep_history: bool) -> Result<BrowserSession, String> {
     let mut cfg = SessionConfig::for_profile(opts.profile);
     cfg.viewport = (opts.viewport_w, opts.viewport_h);
     cfg.fetch_stylesheets = opts.fetch_css;
+    cfg.keep_history = keep_history;
     cfg.allow_http = opts.allow_http;
     cfg.https_only = !opts.allow_http;
     cfg.allow_local_http = true;
@@ -60,7 +65,7 @@ fn run() -> Result<(), String> {
         }
         Mode::Dump { format, urls } => {
             if urls.len() == 1 {
-                let mut session = build_session(&cfg.options)?;
+                let mut session = build_session_with_history(&cfg.options, false)?;
                 let url = &urls[0];
                 let nav_res = session.navigate(url);
                 if let Err(e) = nav_res {
@@ -80,7 +85,7 @@ fn run() -> Result<(), String> {
             }
         }
         Mode::Screenshot { out_path, url } => {
-            let mut session = build_session(&cfg.options)?;
+            let mut session = build_session_with_history(&cfg.options, false)?;
             let nav_res = session.navigate(&url);
             if let Err(e) = nav_res {
                 if cfg.options.show_stats {
@@ -124,7 +129,7 @@ fn run() -> Result<(), String> {
 fn dump_batch(opts: &Options, format: args::DumpFormat, urls: &[String]) -> Result<(), String> {
     let jobs = opts.jobs.max(1).min(urls.len());
     if jobs == 1 {
-        let mut session = build_session(opts)?;
+        let mut session = build_session_with_history(opts, false)?;
         for url in urls {
             session
                 .navigate(url)
@@ -138,37 +143,46 @@ fn dump_batch(opts: &Options, format: args::DumpFormat, urls: &[String]) -> Resu
         return Ok(());
     }
 
-    let mut outputs: Vec<Option<Result<String, String>>> = (0..urls.len()).map(|_| None).collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let shared_dns = bareweb_agent::SharedDnsCache::default();
+    let shared_css = BrowserSession::new_shared_stylesheet_cache();
+    let outputs: std::sync::Mutex<Vec<Option<String>>> =
+        std::sync::Mutex::new((0..urls.len()).map(|_| None).collect());
+
     std::thread::scope(|scope| {
-        let chunk = (urls.len() + jobs - 1) / jobs;
-        let mut handles = Vec::new();
-        for worker in 0..jobs {
-            let start = worker * chunk;
-            if start >= urls.len() {
-                break;
-            }
-            let end = (start + chunk).min(urls.len());
-            let slice = &urls[start..end];
+        let mut handles = Vec::with_capacity(jobs);
+        for _ in 0..jobs {
             let opts = opts.clone();
+            let dns = std::sync::Arc::clone(&shared_dns);
+            let css = std::sync::Arc::clone(&shared_css);
+            let next_idx = &next_idx;
+            let outputs = &outputs;
             handles.push(scope.spawn(move || {
-                let mut session = build_session(&opts)?;
-                let mut local = Vec::with_capacity(slice.len());
-                for url in slice {
+                let mut session = build_session_with_history(&opts, false)?;
+                session.set_shared_caches(dns, css);
+                let mut local: Vec<(usize, String)> = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= urls.len() {
+                        break;
+                    }
+                    let url = &urls[idx];
                     session
                         .navigate(url)
                         .map_err(|e| format!("failed to load '{}': {}", url, e))?;
-                    local.push(format_dump(&mut session, format)?);
+                    local.push((idx, format_dump(&mut session, format)?));
                 }
-                Ok::<_, String>((start, local))
+                if let Ok(mut slot) = outputs.lock() {
+                    for (idx, item) in local {
+                        slot[idx] = Some(item);
+                    }
+                }
+                Ok::<_, String>(())
             }));
         }
         for handle in handles {
             match handle.join() {
-                Ok(Ok((start, local))) => {
-                    for (offset, item) in local.into_iter().enumerate() {
-                        outputs[start + offset] = Some(Ok(item));
-                    }
-                }
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err("batch worker panicked".to_string()),
             }
@@ -176,10 +190,12 @@ fn dump_batch(opts: &Options, format: args::DumpFormat, urls: &[String]) -> Resu
         Ok(())
     })?;
 
-    for item in outputs {
+    let results = outputs
+        .into_inner()
+        .map_err(|_| "batch output mutex poisoned".to_string())?;
+    for item in results {
         match item {
-            Some(Ok(out)) => print!("{}", out),
-            Some(Err(e)) => return Err(e),
+            Some(out) => print!("{}", out),
             None => return Err("batch worker produced no output".to_string()),
         }
     }

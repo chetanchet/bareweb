@@ -1760,6 +1760,68 @@ fn expand_box_shorthand(val: &str) -> (Option<&str>, Option<&str>, Option<&str>,
 
 /// Applies user-agent defaults, external stylesheets, `<style>` elements, and inline
 /// `style="..."` attributes to every element node in `doc`.
+/// Pre-parsed stylesheet indexed by the rightmost compound selector for fast matching.
+#[derive(Clone, Debug)]
+pub struct CompiledStylesheet {
+    rules: Vec<Rule>,
+    order_span: u32,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+    /// Precomputed specificities `(id, class, tag)` indexed in lockstep with `rules`.
+    specificities: Vec<(u32, u32, u32)>,
+}
+
+impl CompiledStylesheet {
+    pub fn compile(css: &str, viewport_width: f32) -> Self {
+        let mut next_order = 1u32;
+        let rules = parse_stylesheet(css, &mut next_order, viewport_width);
+        let order_span = next_order.saturating_sub(1);
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_class: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut universal: Vec<usize> = Vec::new();
+        let mut specificities = Vec::with_capacity(rules.len());
+
+        for (idx, rule) in rules.iter().enumerate() {
+            specificities.push(rule.selector.specificity());
+            if let Some((last, _)) = rule.selector.parts.last() {
+                if let Some(ref id) = last.id {
+                    by_id.entry(id.clone()).or_default().push(idx);
+                } else if let Some(cls) = last.classes.first() {
+                    by_class.entry(cls.clone()).or_default().push(idx);
+                } else if let Some(ref tag) = last.tag {
+                    by_tag.entry(tag.clone()).or_default().push(idx);
+                } else {
+                    universal.push(idx);
+                }
+            } else {
+                universal.push(idx);
+            }
+        }
+
+        Self {
+            rules,
+            order_span,
+            by_id,
+            by_class,
+            by_tag,
+            universal,
+            specificities,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+/// Compile a CSS stylesheet once for reuse across pages or restyle passes.
+pub fn compile_stylesheet(css: &str, viewport_width: f32) -> CompiledStylesheet {
+    CompiledStylesheet::compile(css, viewport_width)
+}
+
 pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
     apply_styles_for_viewport(doc, external_stylesheets, 1024.0);
 }
@@ -1770,15 +1832,25 @@ pub fn apply_styles_for_viewport(
     external_stylesheets: &[&str],
     viewport_width: f32,
 ) {
-    let mut next_order = 1u32;
-    let mut rules: Vec<Rule> = Vec::new();
-
+    let mut sheets: Vec<CompiledStylesheet> = Vec::with_capacity(external_stylesheets.len() + 2);
     for css in external_stylesheets {
-        rules.extend(parse_stylesheet(css, &mut next_order, viewport_width));
+        if !css.trim().is_empty() {
+            sheets.push(CompiledStylesheet::compile(css, viewport_width));
+        }
     }
+    let refs: Vec<&CompiledStylesheet> = sheets.iter().collect();
+    apply_styles_with_compiled(doc, &refs, viewport_width);
+}
 
-    // Collect <style> element text in document order.
+/// Apply pre-compiled external stylesheets plus inline `<style>` tags in `doc`.
+pub fn apply_styles_with_compiled(
+    doc: &mut Document,
+    external_sheets: &[&CompiledStylesheet],
+    viewport_width: f32,
+) {
+    // Compile inline <style> elements once for this pass.
     let style_nodes = doc.find_all_by_tag("style");
+    let mut inline_sheets: Vec<CompiledStylesheet> = Vec::with_capacity(style_nodes.len());
     for sid in style_nodes {
         let mut css = String::new();
         for &child in doc.children(sid) {
@@ -1786,8 +1858,28 @@ pub fn apply_styles_for_viewport(
                 css.push_str(t);
             }
         }
-        rules.extend(parse_stylesheet(&css, &mut next_order, viewport_width));
+        if !css.trim().is_empty() {
+            inline_sheets.push(CompiledStylesheet::compile(&css, viewport_width));
+        }
     }
+
+    let total_sheets = external_sheets.len() + inline_sheets.len();
+    let mut sheet_offsets: Vec<u32> = Vec::with_capacity(total_sheets);
+    let mut next_order = 0u32;
+    let mut max_rules = 0usize;
+    for s in external_sheets.iter().copied().chain(inline_sheets.iter()) {
+        sheet_offsets.push(next_order);
+        next_order = next_order.saturating_add(s.order_span);
+        if s.rules.len() > max_rules {
+            max_rules = s.rules.len();
+        }
+    }
+    next_order = next_order.saturating_add(1);
+
+    // Reusable scratch buffers across the whole tree walk (zero alloc per element).
+    let mut seen: Vec<u32> = vec![0; max_rules];
+    let mut stamp: u32 = 0;
+    let mut candidates: Vec<usize> = Vec::with_capacity(32);
 
     // Walk tree top-down iteratively so children inherit computed styles from parents.
     let root_style = ComputedStyle::default();
@@ -1797,41 +1889,101 @@ pub fn apply_styles_for_viewport(
     }
 
     while let Some((node_id, parent_style)) = stack.pop() {
-        let (tag, inline_style, has_hidden_attr, attrs) = match doc.get(node_id) {
-            Some(Node {
+        let (mut style, mut winners, inline_style) = {
+            let Some(Node {
                 kind: NodeKind::Element { tag, attrs, .. },
                 ..
-            }) => {
-                let inline = attrs
-                    .iter()
-                    .find(|(k, _)| k == "style")
-                    .map(|(_, v)| v.clone());
-                let hidden = attrs.iter().any(|(k, _)| k == "hidden");
-                (tag.clone(), inline, hidden, attrs.clone())
-            }
-            _ => continue,
-        };
+            }) = doc.get(node_id)
+            else {
+                continue;
+            };
 
-        let mut style = ua_default_style(&tag, &parent_style, has_hidden_attr);
-        apply_presentational_hints(&mut style, &tag, &attrs);
-        let mut winners = WinnerMap::default();
-
-        for rule in &rules {
-            if matches_complex(doc, node_id, &rule.selector) {
-                let (id_count, class_count, tag_count) = rule.selector.specificity();
-                let prio = Priority {
-                    important: false,
-                    inline: false,
-                    id_count,
-                    class_count,
-                    tag_count,
-                    order: rule.order,
-                };
-                for decl in &rule.declarations {
-                    winners.apply_decl(decl, prio);
+            let mut inline_css: Option<String> = None;
+            let mut has_hidden_attr = false;
+            let mut elem_id: Option<&str> = None;
+            let mut elem_class: Option<&str> = None;
+            for (k, v) in attrs {
+                match k.as_str() {
+                    "style" => inline_css = Some(v.clone()),
+                    "hidden" => has_hidden_attr = true,
+                    "id" => elem_id = Some(v.as_str()),
+                    "class" => elem_class = Some(v.as_str()),
+                    _ => {}
                 }
             }
-        }
+
+            let mut style = ua_default_style(tag, &parent_style, has_hidden_attr);
+            apply_presentational_hints(&mut style, tag, attrs);
+            let mut winners = WinnerMap::default();
+
+            if total_sheets > 0 {
+                for (si, sheet) in external_sheets
+                    .iter()
+                    .copied()
+                    .chain(inline_sheets.iter())
+                    .enumerate()
+                {
+                    if sheet.rules.is_empty() {
+                        continue;
+                    }
+                    let offset = sheet_offsets[si];
+                    candidates.clear();
+                    stamp = stamp.wrapping_add(1);
+                    if stamp == 0 {
+                        seen.fill(0);
+                        stamp = 1;
+                    }
+
+                    let mut push_bucket = |bucket: &[usize]| {
+                        for &ridx in bucket {
+                            if seen[ridx] != stamp {
+                                seen[ridx] = stamp;
+                                candidates.push(ridx);
+                            }
+                        }
+                    };
+
+                    if !sheet.universal.is_empty() {
+                        push_bucket(&sheet.universal);
+                    }
+                    if let Some(bucket) = sheet.by_tag.get(tag.as_str()) {
+                        push_bucket(bucket);
+                    }
+                    if let Some(id_val) = elem_id {
+                        if let Some(bucket) = sheet.by_id.get(id_val) {
+                            push_bucket(bucket);
+                        }
+                    }
+                    if let Some(cls_attr) = elem_class {
+                        for cls in cls_attr.split_ascii_whitespace() {
+                            if let Some(bucket) = sheet.by_class.get(cls) {
+                                push_bucket(bucket);
+                            }
+                        }
+                    }
+
+                    for &ridx in &candidates {
+                        let rule = &sheet.rules[ridx];
+                        if matches_complex(doc, node_id, &rule.selector) {
+                            let (id_count, class_count, tag_count) = sheet.specificities[ridx];
+                            let prio = Priority {
+                                important: false,
+                                inline: false,
+                                id_count,
+                                class_count,
+                                tag_count,
+                                order: rule.order.saturating_add(offset),
+                            };
+                            for decl in &rule.declarations {
+                                winners.apply_decl(decl, prio);
+                            }
+                        }
+                    }
+                }
+            }
+
+            (style, winners, inline_css)
+        };
 
         if let Some(ref inline_css) = inline_style {
             let cleaned = strip_css_comments(inline_css);
@@ -1844,28 +1996,32 @@ pub fn apply_styles_for_viewport(
                 tag_count: 0,
                 order: next_order,
             };
-            next_order += 1;
+            next_order = next_order.saturating_add(1);
             for decl in &decls {
                 winners.apply_decl(decl, prio);
             }
         }
 
         apply_custom_properties(&mut style, &winners);
-        let resolved = resolve_winner_vars(&winners, &style.custom_properties);
-        apply_winners(&mut style, &resolved, parent_style.font_size);
+        resolve_winner_vars_in_place(&mut winners, &style.custom_properties);
+        apply_winners(&mut style, &winners, parent_style.font_size);
 
         if let Some(NodeKind::Element { computed, .. }) =
             doc.get_mut(node_id).map(|n| &mut n.kind)
         {
-            *computed = style.clone();
+            **computed = style.clone();
         }
 
         let mut children: Vec<NodeId> = doc.children(node_id).to_vec();
         if let Some(sr) = doc.open_shadow_root(node_id) {
             children.extend(doc.children(sr).iter().copied());
         }
-        for child in children.into_iter().rev() {
-            stack.push((child, style.clone()));
+        let n = children.len();
+        if n > 0 {
+            for &child in children[1..].iter().rev() {
+                stack.push((child, style.clone()));
+            }
+            stack.push((children[0], style));
         }
     }
 }
@@ -2613,13 +2769,15 @@ fn apply_custom_properties(style: &mut ComputedStyle, winners: &WinnerMap) {
     }
 }
 
-fn resolve_winner_vars(winners: &WinnerMap, props: &HashMap<String, String>) -> WinnerMap {
-    let mut out = WinnerMap::default();
+fn resolve_winner_vars_in_place(winners: &mut WinnerMap, props: &HashMap<String, String>) {
     macro_rules! resolve_slot {
         ($field:ident) => {
-            if let Some((prio, val)) = &winners.$field {
-                let resolved = resolve_css_vars(val, props, 0).unwrap_or_else(|| val.clone());
-                out.$field = Some((*prio, resolved));
+            if let Some((_, val)) = winners.$field.as_mut() {
+                if val.contains('(') {
+                    if let Some(resolved) = resolve_css_vars(val, props, 0) {
+                        *val = resolved;
+                    }
+                }
             }
         };
     }
@@ -2696,18 +2854,20 @@ fn resolve_winner_vars(winners: &WinnerMap, props: &HashMap<String, String>) -> 
     resolve_slot!(max_width);
     resolve_slot!(min_width);
     resolve_slot!(white_space);
-    out
 }
 
 fn resolve_css_vars(input: &str, props: &HashMap<String, String>, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
+    if !input.contains('(') {
+        return Some(input.to_string());
+    }
     let mut out = String::new();
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if i + 4 <= bytes.len() && input[i..].to_ascii_lowercase().starts_with("var(") {
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
             let start = i + 4;
             let mut depth_p = 1usize;
             let mut j = start;
