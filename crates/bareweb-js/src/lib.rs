@@ -25,7 +25,7 @@ impl Default for JsConfig {
         Self {
             memory_limit_bytes: 16 * 1024 * 1024, // 16 MiB
             stack_limit_bytes: 512 * 1024,        // 512 KiB
-            timeout_ms: 200,
+            timeout_ms: 2000,
             max_scripts: 64,
             max_script_bytes: 2 * 1024 * 1024, // 2 MiB
             max_timers: 128,

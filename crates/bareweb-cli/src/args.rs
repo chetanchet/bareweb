@@ -9,7 +9,7 @@ pub const DEFAULT_VIEWPORT_H: u32 = 768;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_JS_MEM_MB: usize = 16;
-pub const DEFAULT_JS_TIMEOUT_MS: u64 = 200;
+pub const DEFAULT_JS_TIMEOUT_MS: u64 = 2000;
 pub const MAX_VIEWPORT_DIM: u32 = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,7 +555,7 @@ PROFILE & PRIVACY OPTIONS:
   --js                     Enable sandboxed QuickJS-ng engine (privacy default: OFF)
   --no-js                  Disable JavaScript even in --profile compat
   --js-mem <mb>            QuickJS-ng memory limit in MB (default: 16)
-  --js-timeout <ms>        QuickJS-ng per-turn timeout in ms (default: 200)
+  --js-timeout <ms>        QuickJS-ng per-turn timeout in ms (default: 2000)
   --viewport <WxH>         Layout viewport dimensions (default: 1024x768)
   --timeout <secs>         Network timeout in seconds (default: 15)
   --max-bytes <n>          Max response body size in bytes (default: 8388608)

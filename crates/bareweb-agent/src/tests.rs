@@ -500,7 +500,7 @@ fn privacy_and_compat_session_profiles() {
     assert!(!compat_cfg.block_trackers);
     assert!(!compat_cfg.send_dnt_gpc);
     assert_eq!(compat_cfg.js_memory_limit_mb, 16);
-    assert_eq!(compat_cfg.js_timeout_ms, 200);
+    assert_eq!(compat_cfg.js_timeout_ms, 2000);
 
     let html = r#"<html><head><title>Compat</title></head><body><p id="out">before</p><script>document.getElementById('out').textContent='after';</script></body></html>"#;
     let mut compat = BrowserSession::new(compat_cfg);
@@ -942,4 +942,116 @@ fn click_js_exception_is_surfaced() {
         msg.contains("click exploded"),
         "click should surface JS exception, got: {msg}"
     );
+}
+
+fn spawn_feed_site() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind feed mock");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let handle = thread::spawn(move || {
+        for stream_res in listener.incoming().take(8) {
+            let Ok(mut stream) = stream_res else { break };
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break usize::MAX,
+                    Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if header_end == usize::MAX {
+                continue;
+            }
+            let header_str = String::from_utf8_lossy(&req_bytes[..header_end]).into_owned();
+            let first_line = header_str.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let (status, content_type, body) = if path.starts_with("/api/?f=latest") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"Show A - 01":{"show":"Show A","episode":"01","time":"New"}}"#.to_string(),
+                )
+            } else if path.starts_with("/api/?f=schedule") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"tz":"UTC","schedule":[{"title":"PSYREN","time":"14:30"}]}"#.to_string(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<!doctype html>
+<html><body>
+  <h2>Airtime today</h2>
+  <table id="schedule-table"></table>
+  <h2>New and hot</h2>
+  <table id="releases-table"></table>
+  <script>
+    document.addEventListener("DOMContentLoaded", function () {
+      var timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      function fill(tableId, rowsHtml) {
+        document.getElementById(tableId).innerHTML = rowsHtml;
+      }
+      var xhr1 = new XMLHttpRequest();
+      xhr1.open("GET", "/api/?f=schedule&tz=" + timezone);
+      xhr1.onreadystatechange = function () {
+        if (xhr1.readyState === 4 && xhr1.status === 200) {
+          var data = JSON.parse(xhr1.responseText);
+          var html = "";
+          for (var i = 0; i < data.schedule.length; i++) {
+            html += "<tr><td>" + data.schedule[i].title + "</td><td>" + data.schedule[i].time + "</td></tr>";
+          }
+          fill("schedule-table", html);
+        }
+      };
+      xhr1.send();
+      fetch("/api/?f=latest&tz=" + timezone)
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          var html = "";
+          Object.keys(data).forEach(function (key) {
+            html += "<tr><td>" + data[key].show + " — " + data[key].episode + "</td><td>" + data[key].time + "</td></tr>";
+          });
+          fill("releases-table", html);
+        });
+    });
+  </script>
+</body></html>"#
+                        .to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (base_url, handle)
+}
+
+#[test]
+fn compat_js_populates_xhr_and_fetch_feed_tables() {
+    let (base, _handle) = spawn_feed_site();
+    let mut cfg = SessionConfig::for_profile(RuntimeProfile::Compat);
+    cfg.viewport = (1280, 720);
+    cfg.js_timeout_ms = 2000;
+    let mut session = BrowserSession::new(cfg);
+    session.navigate(&base).unwrap();
+    let text = session.text().to_string();
+    assert!(
+        text.contains("PSYREN") && text.contains("14:30"),
+        "XHR schedule feed should populate Airtime today, text={text}"
+    );
+    assert!(
+        text.contains("Show A") && text.contains("01"),
+        "fetch latest feed should populate New and hot, text={text}"
+    );
+    let stats = session.stats();
+    assert!(stats.js_enabled);
+    assert_eq!(stats.js_scripts_failed, 0, "feed scripts should run: {:?}", stats.js_last_error);
 }

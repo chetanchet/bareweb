@@ -41,6 +41,8 @@ pub enum NodeKind {
     Comment(String),
     /// Shadow root attached to a host element. Not listed in the host's light-DOM children.
     ShadowRoot { mode: ShadowMode },
+    /// Lightweight container used by `document.createDocumentFragment()`.
+    DocumentFragment,
 }
 
 /// Single node in the arena DOM.
@@ -236,6 +238,34 @@ impl Document {
         self.add_node(None, NodeKind::Text(text.to_string()))
     }
 
+    /// Creates a detached document fragment.
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        self.add_node(None, NodeKind::DocumentFragment)
+    }
+
+    fn is_fragment(&self, id: NodeId) -> bool {
+        matches!(
+            self.get(id).map(|n| &n.kind),
+            Some(NodeKind::DocumentFragment)
+        )
+    }
+
+    /// Creates a detached HTML document skeleton and returns `(html, head, body)`.
+    pub fn create_html_document(&mut self, title: &str) -> (NodeId, NodeId, NodeId) {
+        let html = self.create_element("html");
+        let head = self.create_element("head");
+        let body = self.create_element("body");
+        self.append_child(html, head);
+        self.append_child(html, body);
+        if !title.is_empty() {
+            let title_el = self.create_element("title");
+            let txt = self.create_text(title);
+            self.append_child(title_el, txt);
+            self.append_child(head, title_el);
+        }
+        (html, head, body)
+    }
+
     /// Returns `true` if `ancestor` is valid and equals `descendant` or is an ancestor of it.
     pub fn contains(&self, ancestor: NodeId, descendant: NodeId) -> bool {
         if self.get(ancestor).is_none() || self.get(descendant).is_none() {
@@ -254,6 +284,13 @@ impl Document {
     /// Appends `child` as the last child of `parent`, detaching it from any previous parent.
     /// Safely ignores invalid ids, self-parenting, root adoption, cycles, and non-container parents.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if self.is_fragment(child) {
+            let kids = self.children(child).to_vec();
+            for kid in kids {
+                self.append_child(parent, kid);
+            }
+            return;
+        }
         if !self.can_reparent(parent, child) {
             return;
         }
@@ -299,6 +336,14 @@ impl Document {
         new_child: NodeId,
         ref_child: Option<NodeId>,
     ) -> bool {
+        if self.is_fragment(new_child) {
+            let kids = self.children(new_child).to_vec();
+            let mut ok = true;
+            for kid in kids {
+                ok &= self.insert_before(parent, kid, ref_child);
+            }
+            return ok;
+        }
         if !self.can_reparent(parent, new_child) {
             return false;
         }
@@ -486,7 +531,10 @@ impl Document {
         };
         if !matches!(
             pnode.kind,
-            NodeKind::Document | NodeKind::Element { .. } | NodeKind::ShadowRoot { .. }
+            NodeKind::Document
+                | NodeKind::Element { .. }
+                | NodeKind::ShadowRoot { .. }
+                | NodeKind::DocumentFragment
         ) {
             return false;
         }
@@ -611,7 +659,7 @@ impl Document {
                 out.push_str(c);
                 out.push_str("-->");
             }
-            NodeKind::ShadowRoot { .. } => {
+            NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
                 for &child in &node.children {
                     self.serialize_node(child, false, out);
                 }
@@ -648,7 +696,10 @@ impl Document {
         };
         if !matches!(
             kind,
-            NodeKind::Document | NodeKind::Element { .. } | NodeKind::ShadowRoot { .. }
+            NodeKind::Document
+                | NodeKind::Element { .. }
+                | NodeKind::ShadowRoot { .. }
+                | NodeKind::DocumentFragment
         ) {
             return;
         }
@@ -735,7 +786,7 @@ impl Document {
                         stack.push(child);
                     }
                 }
-                NodeKind::ShadowRoot { .. } => {
+                NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment => {
                     for &child in node.children.iter().rev() {
                         stack.push(child);
                     }

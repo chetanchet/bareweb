@@ -35,6 +35,7 @@ impl Default for Color {
 pub enum Display {
     Block,
     Inline,
+    InlineBlock,
     None,
     Flex,
     InlineFlex,
@@ -71,6 +72,26 @@ impl Display {
                 | Self::TableCell
                 | Self::TableCaption
         )
+    }
+
+    pub fn as_css(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Inline => "inline",
+            Self::InlineBlock => "inline-block",
+            Self::None => "none",
+            Self::Flex => "flex",
+            Self::InlineFlex => "inline-flex",
+            Self::ListItem => "list-item",
+            Self::Table => "table",
+            Self::InlineTable => "inline-table",
+            Self::TableRowGroup => "table-row-group",
+            Self::TableHeaderGroup => "table-header-group",
+            Self::TableFooterGroup => "table-footer-group",
+            Self::TableRow => "table-row",
+            Self::TableCell => "table-cell",
+            Self::TableCaption => "table-caption",
+        }
     }
 
     /// Block-level formatting contexts, including tables laid out in normal flow.
@@ -229,6 +250,7 @@ impl Default for AlignSelf {
 pub enum FlexBasis {
     Auto,
     Length(f32),
+    Percent(f32),
 }
 
 impl Default for FlexBasis {
@@ -280,6 +302,8 @@ pub struct ComputedStyle {
     pub table_layout_fixed: bool,
     pub float: Float,
     pub overflow_hidden: bool,
+    /// True when `clip`/`clip-path` collapse the used paint area to ~0.
+    pub clip_hidden: bool,
     /// Used border width in CSS pixels (tables/cells and presentational `border=`).
     pub border_width: f32,
 }
@@ -326,6 +350,7 @@ impl Default for ComputedStyle {
             table_layout_fixed: false,
             float: Float::None,
             overflow_hidden: false,
+            clip_hidden: false,
             border_width: 0.0,
         }
     }
@@ -826,14 +851,19 @@ fn strip_css_comments(input: &str) -> String {
     out
 }
 
-fn parse_stylesheet(css: &str, next_order: &mut u32) -> Vec<Rule> {
+fn parse_stylesheet(css: &str, next_order: &mut u32, viewport_width: f32) -> Vec<Rule> {
     let cleaned = strip_css_comments(css);
     let mut rules = Vec::new();
-    parse_stylesheet_block(&cleaned, next_order, &mut rules);
+    parse_stylesheet_block(&cleaned, next_order, &mut rules, viewport_width);
     rules
 }
 
-fn parse_stylesheet_block(css: &str, next_order: &mut u32, rules: &mut Vec<Rule>) {
+fn parse_stylesheet_block(
+    css: &str,
+    next_order: &mut u32,
+    rules: &mut Vec<Rule>,
+    viewport_width: f32,
+) {
     let bytes = css.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -868,8 +898,8 @@ fn parse_stylesheet_block(css: &str, next_order: &mut u32, rules: &mut Vec<Rule>
                 let inner = &css[bp + 1..block_end];
                 // Apply screen/all media rules that match a desktop viewport.
                 // Mobile-only max-width queries (e.g. Hacker News at <=750px) stay inactive.
-                if header.starts_with("@media") && media_query_applies(&header) {
-                    parse_stylesheet_block(inner, next_order, rules);
+                if header.starts_with("@media") && media_query_applies(&header, viewport_width) {
+                    parse_stylesheet_block(inner, next_order, rules, viewport_width);
                 }
                 i = (block_end + 1).min(len);
             } else if let Some(sp) = semi_pos {
@@ -1061,6 +1091,8 @@ struct WinnerMap {
     overflow: Option<(Priority, String)>,
     overflow_x: Option<(Priority, String)>,
     overflow_y: Option<(Priority, String)>,
+    clip: Option<(Priority, String)>,
+    clip_path: Option<(Priority, String)>,
     border_width: Option<(Priority, String)>,
     border: Option<(Priority, String)>,
 }
@@ -1151,6 +1183,8 @@ impl WinnerMap {
             "overflow" => Self::set(&mut self.overflow, prio, v),
             "overflow-x" => Self::set(&mut self.overflow_x, prio, v),
             "overflow-y" => Self::set(&mut self.overflow_y, prio, v),
+            "clip" => Self::set(&mut self.clip, prio, v),
+            "clip-path" => Self::set(&mut self.clip_path, prio, v),
             "border-width" => Self::set(&mut self.border_width, prio, v),
             "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
                 Self::set(&mut self.border, prio, v)
@@ -1188,11 +1222,20 @@ fn expand_box_shorthand(val: &str) -> (Option<&str>, Option<&str>, Option<&str>,
 /// Applies user-agent defaults, external stylesheets, `<style>` elements, and inline
 /// `style="..."` attributes to every element node in `doc`.
 pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
+    apply_styles_for_viewport(doc, external_stylesheets, 1024.0);
+}
+
+/// Like [`apply_styles`], but evaluates `@media` queries against `viewport_width`.
+pub fn apply_styles_for_viewport(
+    doc: &mut Document,
+    external_stylesheets: &[&str],
+    viewport_width: f32,
+) {
     let mut next_order = 1u32;
     let mut rules: Vec<Rule> = Vec::new();
 
     for css in external_stylesheets {
-        rules.extend(parse_stylesheet(css, &mut next_order));
+        rules.extend(parse_stylesheet(css, &mut next_order, viewport_width));
     }
 
     // Collect <style> element text in document order.
@@ -1204,7 +1247,7 @@ pub fn apply_styles(doc: &mut Document, external_stylesheets: &[&str]) {
                 css.push_str(t);
             }
         }
-        rules.extend(parse_stylesheet(&css, &mut next_order));
+        rules.extend(parse_stylesheet(&css, &mut next_order, viewport_width));
     }
 
     // Walk tree top-down iteratively so children inherit computed styles from parents.
@@ -1489,7 +1532,8 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
     if let Some((_, val)) = &w.display {
         match val.trim().to_ascii_lowercase().as_str() {
             "block" | "flow-root" | "grid" => style.display = Display::Block,
-            "inline" | "inline-block" => style.display = Display::Inline,
+            "inline" => style.display = Display::Inline,
+            "inline-block" => style.display = Display::InlineBlock,
             "inline-flex" => style.display = Display::InlineFlex,
             "none" => style.display = Display::None,
             "flex" => style.display = Display::Flex,
@@ -1758,6 +1802,16 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             style.overflow_hidden = true;
         }
     }
+    if let Some((_, v)) = &w.clip {
+        if clip_rect_hides(v) {
+            style.clip_hidden = true;
+        }
+    }
+    if let Some((_, v)) = &w.clip_path {
+        if clip_path_hides(v) {
+            style.clip_hidden = true;
+        }
+    }
     if let Some((_, v)) = &w.border_width {
         if let Some(px) = parse_border_width_token(v, elem_fs) {
             style.border_width = px;
@@ -1796,26 +1850,30 @@ fn apply_specified_size(
 
 /// Desktop-oriented media matching. Print rules are ignored; max-width queries
 /// narrower than a typical laptop viewport are treated as non-matching.
-fn media_query_applies(header: &str) -> bool {
+fn media_query_applies(header: &str, viewport_width: f32) -> bool {
     let h = header.to_ascii_lowercase();
     if h.contains("print") && !h.contains("screen") {
         return false;
     }
-    const VIEWPORT: f32 = 1024.0;
-    if let Some(max_w) = media_feature_px(&h, "max-width") {
-        if max_w + 0.5 < VIEWPORT {
+    let viewport = if viewport_width.is_finite() && viewport_width > 0.0 {
+        viewport_width
+    } else {
+        1024.0
+    };
+    if let Some(max_w) = media_feature_px(&h, "max-width", viewport) {
+        if max_w + 0.5 < viewport {
             return false;
         }
     }
-    if let Some(min_w) = media_feature_px(&h, "min-width") {
-        if min_w > VIEWPORT + 0.5 {
+    if let Some(min_w) = media_feature_px(&h, "min-width", viewport) {
+        if min_w > viewport + 0.5 {
             return false;
         }
     }
     true
 }
 
-fn media_feature_px(header: &str, feature: &str) -> Option<f32> {
+fn media_feature_px(header: &str, feature: &str, viewport_width: f32) -> Option<f32> {
     let idx = header.find(feature)?;
     let rest = header[idx + feature.len()..].trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
@@ -1825,10 +1883,44 @@ fn media_feature_px(header: &str, feature: &str) -> Option<f32> {
             c.is_ascii_digit() || matches!(*c, '.' | 'p' | 'x' | 'e' | 'm' | 'r')
         })
         .collect();
-    parse_length(&token, 16.0, 16.0, VIEWPORT_PCT_BASE)
+    parse_length(&token, 16.0, 16.0, viewport_width)
 }
 
-const VIEWPORT_PCT_BASE: f32 = 1024.0;
+fn clip_rect_hides(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "auto" || s == "none" {
+        return false;
+    }
+    let inner = s
+        .strip_prefix("rect(")
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or("");
+    if inner.is_empty() {
+        return false;
+    }
+    let parts: Vec<f32> = inner
+        .split(|c| c == ',' || c == ' ')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| parse_length(p, 16.0, 16.0, 0.0))
+        .collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    let (top, right, bottom, left) = (parts[0], parts[1], parts[2], parts[3]);
+    (right - left).abs() <= 1.0 && (bottom - top).abs() <= 1.0
+}
+
+fn clip_path_hides(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "none" {
+        return false;
+    }
+    let Some(inner) = s.strip_prefix("inset(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    let first = inner.split_whitespace().next().unwrap_or("");
+    parse_percent(first).map(|p| p >= 50.0).unwrap_or(false)
+}
 
 fn parse_percent(val: &str) -> Option<f32> {
     let s = val.trim();
@@ -1992,6 +2084,8 @@ fn parse_flex_basis(val: &str, elem_fs: f32) -> FlexBasis {
     let lower = val.trim().to_ascii_lowercase();
     if lower == "auto" || lower == "content" || lower == "max-content" || lower == "min-content" {
         FlexBasis::Auto
+    } else if let Some(pct) = parse_percent(&lower) {
+        FlexBasis::Percent(pct)
     } else if let Some(px) = parse_length(&lower, elem_fs, 16.0, 800.0) {
         FlexBasis::Length(px.max(0.0))
     } else {
