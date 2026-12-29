@@ -43,7 +43,7 @@ bareweb is faster in **6/6** benchmarks. Measured on Ubuntu 24.04 x86_64 (4× In
 
 ## Quick Start
 
-Requires Rust stable (edition 2021) and system OpenSSL, zlib, and brotli development packages (`libssl-dev`, `zlib1g-dev`, `libbrotli-dev` on Debian/Ubuntu).
+Requires Rust stable (edition 2021) and system OpenSSL, zlib, and brotli development packages (`libssl-dev`, `zlib1g-dev`, `libbrotli-dev` on Debian/Ubuntu; `brew install openssl@3 brotli` on macOS, where Homebrew paths are detected automatically). The visual build additionally needs FreeType, Fontconfig, libpng, and libjpeg (`libfreetype-dev libfontconfig1-dev libpng-dev libjpeg-dev` on Debian/Ubuntu; `brew install freetype fontconfig libpng jpeg-turbo` on macOS; WebP is picked up when `webp` is installed).
 
 ```bash
 git clone https://github.com/chetanchet/bareweb.git
