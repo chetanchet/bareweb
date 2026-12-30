@@ -227,14 +227,17 @@ bareweb uses a compact software renderer designed for layout debugging, fast sna
 
 **Supported today**
 - Block, inline, list-item, CSS Flexbox, CSS Grid (`fr`, `repeat`, `minmax`, `gap`, `grid-column`), and CSS tables (`colspan`/`rowspan`, HTML table attributes).
-- `position: relative/absolute/fixed/sticky`, `z-index`, `box-sizing`, `border-radius`, `opacity`, basic `float: left/right`, and inline `<svg>` (`viewBox`, shapes, `M/L/H/V/Z` paths).
+- Multi-float `FloatBox` band wrapping, `clear: left | right | both`, and overflow/scrolling containers (`overflow` / `overflow-x` / `overflow-y`: `visible | hidden | clip | scroll | auto`) with command/hit clipping and rendered scrollbar tracks/thumbs.
+- `position: relative/absolute/fixed/sticky`, stacking order with negative `z-index` layers painted behind in-flow content, `isolation: isolate`, `box-sizing`, `border-radius`, `opacity`, and inline `<svg>` (`viewBox`, shapes, `M/L/H/V/Z` paths).
+- Real `<canvas>` 2D software rendering (`fillRect`, `clearRect`, `strokeRect`, paths, `arc`, `fill`, `stroke`, `save`/`restore`, transforms, `getImageData`/`putImageData`, `toDataURL('image/png')`) synced into screenshots.
+- Advanced CSS selectors: `:has()`, `:is()`, `:where()`, `:not()`, `:empty`, `:checked`, `:disabled`, `:enabled`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:nth-of-type()`, `:nth-last-of-type()`, and `[attr|=val]`.
+- `@font-face` parsing and bounded, privacy-aware TTF/OTF web font fetching into FreeType memory faces under `--features visual`.
 - Default build uses an 8×16 bitmap font and compact image placeholders. `--features visual` adds FreeType/Fontconfig fonts and PNG/JPEG decoding (plus WebP when `libwebp` is installed).
 - `--gui` loads `libX11.so.6` at runtime with Back/Forward, URL bar, loading indicator, wheel scrolling, and text editing.
 
-**Not implemented yet**
-- Complete float/clear wrapping and scrolling containers.
-- `<canvas>`, WebGL, and WebGPU.
-- Full Web Platform Tests / Chrome parity (advanced selectors, full stacking contexts, downloaded web fonts).
+**Intentionally out of scope / not implemented yet**
+- WebGL and WebGPU (GPU shader pipelines are outside the scope of a zero-crates.io-dependency CPU software engine).
+- Full Web Platform Tests / Chrome parity (complete stacking-context compositing layers, font-selection matching across arbitrary fallback lists, downloaded WOFF2 fonts, and full float/inline wrapping edge cases).
 
 ## License
 

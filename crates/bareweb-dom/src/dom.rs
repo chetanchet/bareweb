@@ -118,6 +118,18 @@ impl Node {
 
 /// Arena-based DOM tree.
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::css::FontFaceRule;
+
+/// Backing RGBA pixel buffer for an HTML `<canvas>` 2D context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanvasBuffer {
+    pub width: u32,
+    pub height: u32,
+    /// Straight RGBA8 row-major pixels (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
 
 const TAG_SCRIPT: u64 = 1 << 0;
 const TAG_STYLE: u64 = 1 << 1;
@@ -128,6 +140,7 @@ const TAG_IMG: u64 = 1 << 5;
 const TAG_SVG: u64 = 1 << 6;
 const TAG_TABLE: u64 = 1 << 7;
 const TAG_IFRAME: u64 = 1 << 8;
+const TAG_CANVAS: u64 = 1 << 9;
 
 #[inline]
 fn tag_bit(tag: &str) -> u64 {
@@ -149,6 +162,8 @@ fn tag_bit(tag: &str) -> u64 {
         TAG_TABLE
     } else if tag.eq_ignore_ascii_case("iframe") {
         TAG_IFRAME
+    } else if tag.eq_ignore_ascii_case("canvas") {
+        TAG_CANVAS
     } else {
         0
     }
@@ -160,6 +175,9 @@ pub struct Document {
     pub root: NodeId,
     tag_mask: u64,
     id_index: HashMap<String, NodeId>,
+    canvases: HashMap<NodeId, Arc<CanvasBuffer>>,
+    /// `@font-face` rules collected from stylesheets during the most recent style pass.
+    pub font_faces: Vec<FontFaceRule>,
 }
 
 impl Default for Document {
@@ -184,6 +202,8 @@ impl Document {
             root: root_id,
             tag_mask: 0,
             id_index: HashMap::new(),
+            canvases: HashMap::new(),
+            font_faces: Vec::new(),
         }
     }
 
@@ -203,6 +223,8 @@ impl Document {
             root: root_id,
             tag_mask: 0,
             id_index: HashMap::new(),
+            canvases: HashMap::new(),
+            font_faces: Vec::new(),
         }
     }
 
@@ -1128,6 +1150,36 @@ impl Document {
                 break;
             }
         }
+    }
+
+    /// Stores or replaces the RGBA pixel buffer backing a `<canvas>` node.
+    pub fn set_canvas_buffer(&mut self, node_id: NodeId, width: u32, height: u32, rgba: Vec<u8>) {
+        if width == 0 || height == 0 {
+            self.canvases.remove(&node_id);
+            return;
+        }
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if rgba.len() != expected {
+            return;
+        }
+        self.canvases.insert(
+            node_id,
+            Arc::new(CanvasBuffer {
+                width,
+                height,
+                rgba,
+            }),
+        );
+    }
+
+    /// Returns the RGBA pixel buffer backing a `<canvas>` node, if any script has drawn to it.
+    pub fn canvas_buffer(&self, node_id: NodeId) -> Option<&Arc<CanvasBuffer>> {
+        self.canvases.get(&node_id)
+    }
+
+    /// Drops any stored `<canvas>` pixel buffer for `node_id`.
+    pub fn clear_canvas_buffer(&mut self, node_id: NodeId) {
+        self.canvases.remove(&node_id);
     }
 
     /// Returns true if any element node in the arena has the given tag name (case-insensitive).

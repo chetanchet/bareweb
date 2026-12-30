@@ -770,24 +770,456 @@
         }
         get text() { return this.textContent; }
         set text(v) { this.textContent = v; }
+        get width() {
+            const v = parseInt(host.getAttr(getNodeId(this), "width") || "", 10);
+            if (Number.isFinite(v) && v >= 0) return v;
+            return String(this.tagName || "").toLowerCase() === "canvas" ? 300 : 0;
+        }
+        set width(v) {
+            const n = Math.max(0, v | 0);
+            host.setAttr(getNodeId(this), "width", String(n));
+            if (this._canvas2d) this._canvas2d._resize(n, this.height);
+        }
+        get height() {
+            const v = parseInt(host.getAttr(getNodeId(this), "height") || "", 10);
+            if (Number.isFinite(v) && v >= 0) return v;
+            return String(this.tagName || "").toLowerCase() === "canvas" ? 150 : 0;
+        }
+        set height(v) {
+            const n = Math.max(0, v | 0);
+            host.setAttr(getNodeId(this), "height", String(n));
+            if (this._canvas2d) this._canvas2d._resize(this.width, n);
+        }
+        get scrollTop() { return this._scrollTop || 0; }
+        set scrollTop(v) { this._scrollTop = Math.max(0, Number(v) || 0); }
+        get scrollLeft() { return this._scrollLeft || 0; }
+        set scrollLeft(v) { this._scrollLeft = Math.max(0, Number(v) || 0); }
+        get scrollWidth() { return this.clientWidth; }
+        get scrollHeight() { return this.clientHeight; }
+        get clientWidth() {
+            const w = parseFloat(this.style.width || host.getComputedStyle(getNodeId(this), "width"));
+            return Number.isFinite(w) && w >= 0 ? Math.round(w) : this.width;
+        }
+        get clientHeight() {
+            const h = parseFloat(this.style.height || host.getComputedStyle(getNodeId(this), "height"));
+            return Number.isFinite(h) && h >= 0 ? Math.round(h) : this.height;
+        }
         getContext(kind) {
             if (String(this.tagName || "").toLowerCase() !== "canvas") return null;
+            if (String(kind || "").toLowerCase() !== "2d") return null;
+            if (this._canvas2d) return this._canvas2d;
             const canvas = this;
+            const nid = getNodeId(this);
+            const NAMED = {
+                black:[0,0,0,255], white:[255,255,255,255], red:[255,0,0,255],
+                green:[0,128,0,255], lime:[0,255,0,255], blue:[0,0,255,255],
+                yellow:[255,255,0,255], cyan:[0,255,255,255], magenta:[255,0,255,255],
+                gray:[128,128,128,255], grey:[128,128,128,255], orange:[255,165,0,255],
+                purple:[128,0,128,255], transparent:[0,0,0,0], silver:[192,192,192,255],
+                navy:[0,0,128,255], teal:[0,128,128,255], maroon:[128,0,0,255]
+            };
+            const parseColor = (raw) => {
+                if (typeof raw !== "string") return [0, 0, 0, 255];
+                const s = raw.trim().toLowerCase();
+                if (NAMED[s]) return NAMED[s];
+                if (s[0] === "#") {
+                    const h = s.slice(1);
+                    if (h.length === 3) {
+                        return [parseInt(h[0]+h[0],16), parseInt(h[1]+h[1],16), parseInt(h[2]+h[2],16), 255];
+                    }
+                    if (h.length === 6 || h.length === 8) {
+                        return [
+                            parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16),
+                            parseInt(h.slice(4,6),16), h.length === 8 ? parseInt(h.slice(6,8),16) : 255
+                        ];
+                    }
+                }
+                const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+                if (m) {
+                    const a = m[4] === undefined ? 1 : Math.max(0, Math.min(1, parseFloat(m[4])));
+                    return [m[1]|0, m[2]|0, m[3]|0, Math.round(a * 255)];
+                }
+                return [0, 0, 0, 255];
+            };
+            const clampByte = (v) => v < 0 ? 0 : (v > 255 ? 255 : (v + 0.5) | 0);
+            let w = Math.max(1, Math.min(1024, canvas.width || 300));
+            let h = Math.max(1, Math.min(1024, canvas.height || 150));
+            let buf = new Uint8ClampedArray(w * h * 4);
+            let dirty = false;
+            let flushQueued = false;
+            let path = [];
+            let curX = 0, curY = 0;
+            let tx = 0, ty = 0, sx = 1, sy = 1;
+            const stateStack = [];
+            const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const toBase64 = (bytes) => {
+                let out = "";
+                const len = bytes.length;
+                for (let i = 0; i < len; i += 3) {
+                    const a = bytes[i];
+                    const b = i + 1 < len ? bytes[i + 1] : 0;
+                    const c = i + 2 < len ? bytes[i + 2] : 0;
+                    const trip = (a << 16) | (b << 8) | c;
+                    out += B64[(trip >> 18) & 63]
+                         + B64[(trip >> 12) & 63]
+                         + (i + 1 < len ? B64[(trip >> 6) & 63] : "=")
+                         + (i + 2 < len ? B64[trip & 63] : "=");
+                }
+                return out;
+            };
+            const syncNow = () => {
+                flushQueued = false;
+                if (!dirty) return;
+                dirty = false;
+                if (w > 0 && h > 0 && w <= 1024 && h <= 1024) {
+                    host.setCanvasRgba(nid, w, h, toBase64(buf));
+                }
+            };
+            const markDirty = () => {
+                dirty = true;
+                if (!flushQueued) {
+                    flushQueued = true;
+                    if (typeof queueMicrotask === "function") queueMicrotask(syncNow);
+                }
+            };
+            const blendPx = (px, py, col, alphaScale) => {
+                if (px < 0 || py < 0 || px >= w || py >= h) return;
+                const sa = (col[3] / 255) * alphaScale;
+                if (sa <= 0) return;
+                const idx = (py * w + px) * 4;
+                if (sa >= 0.999) {
+                    buf[idx] = col[0]; buf[idx + 1] = col[1]; buf[idx + 2] = col[2]; buf[idx + 3] = 255;
+                    return;
+                }
+                const da = buf[idx + 3] / 255;
+                const outA = sa + da * (1 - sa);
+                if (outA <= 0) return;
+                buf[idx] = clampByte((col[0] * sa + buf[idx] * da * (1 - sa)) / outA);
+                buf[idx + 1] = clampByte((col[1] * sa + buf[idx + 1] * da * (1 - sa)) / outA);
+                buf[idx + 2] = clampByte((col[2] * sa + buf[idx + 2] * da * (1 - sa)) / outA);
+                buf[idx + 3] = clampByte(outA * 255);
+            };
+            const drawLinePx = (x0, y0, x1, y1, col, alphaScale, lw) => {
+                let ix0 = Math.round(x0), iy0 = Math.round(y0);
+                const ix1 = Math.round(x1), iy1 = Math.round(y1);
+                const dx = Math.abs(ix1 - ix0), dy = -Math.abs(iy1 - iy0);
+                const stepX = ix0 < ix1 ? 1 : -1, stepY = iy0 < iy1 ? 1 : -1;
+                let err = dx + dy;
+                const r = Math.max(0, Math.floor((lw - 1) / 2));
+                for (let iter = 0; iter < 8192; iter++) {
+                    if (r === 0) {
+                        blendPx(ix0, iy0, col, alphaScale);
+                    } else {
+                        for (let oy = -r; oy <= r; oy++) {
+                            for (let ox = -r; ox <= r; ox++) blendPx(ix0 + ox, iy0 + oy, col, alphaScale);
+                        }
+                    }
+                    if (ix0 === ix1 && iy0 === iy1) break;
+                    const e2 = 2 * err;
+                    if (e2 >= dy) { err += dy; ix0 += stepX; }
+                    if (e2 <= dx) { err += dx; iy0 += stepY; }
+                }
+            };
+            const fillPoly = (pts, col, alphaScale) => {
+                if (pts.length < 3) return;
+                let minY = h, maxY = -1;
+                for (let i = 0; i < pts.length; i++) {
+                    if (pts[i][1] < minY) minY = pts[i][1];
+                    if (pts[i][1] > maxY) maxY = pts[i][1];
+                }
+                const sy0 = Math.max(0, Math.floor(minY));
+                const sy1 = Math.min(h - 1, Math.ceil(maxY));
+                const xs = [];
+                for (let y = sy0; y <= sy1; y++) {
+                    xs.length = 0;
+                    const yf = y + 0.5;
+                    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+                        const y0 = pts[j][1], y1 = pts[i][1];
+                        if ((y0 <= yf && y1 > yf) || (y1 <= yf && y0 > yf)) {
+                            xs.push(pts[j][0] + ((yf - y0) / (y1 - y0)) * (pts[i][0] - pts[j][0]));
+                        }
+                    }
+                    xs.sort((a, b) => a - b);
+                    for (let k = 0; k + 1 < xs.length; k += 2) {
+                        const xStart = Math.max(0, Math.ceil(xs[k]));
+                        const xEnd = Math.min(w - 1, Math.floor(xs[k + 1]));
+                        for (let x = xStart; x <= xEnd; x++) blendPx(x, y, col, alphaScale);
+                    }
+                }
+            };
             const ctx2d = {
                 canvas,
                 fillStyle: "#000",
+                strokeStyle: "#000",
+                globalAlpha: 1,
+                lineWidth: 1,
                 font: "10px sans-serif",
                 textBaseline: "alphabetic",
-                fillText() {},
-                clearRect() {},
-                fillRect() {},
-                getImageData(x, y, w, h) {
-                    const width = Math.max(0, w | 0);
-                    const height = Math.max(0, h | 0);
+                textAlign: "start",
+                _resize(nw, nh) {
+                    w = Math.max(1, Math.min(1024, nw | 0 || 1));
+                    h = Math.max(1, Math.min(1024, nh | 0 || 1));
+                    buf = new Uint8ClampedArray(w * h * 4);
+                    path = [];
+                    markDirty();
+                },
+                _sync() { syncNow(); },
+                save() {
+                    stateStack.push({
+                        fillStyle: this.fillStyle, strokeStyle: this.strokeStyle,
+                        globalAlpha: this.globalAlpha, lineWidth: this.lineWidth,
+                        font: this.font, textBaseline: this.textBaseline, textAlign: this.textAlign,
+                        tx, ty, sx, sy
+                    });
+                },
+                restore() {
+                    const st = stateStack.pop();
+                    if (!st) return;
+                    this.fillStyle = st.fillStyle; this.strokeStyle = st.strokeStyle;
+                    this.globalAlpha = st.globalAlpha; this.lineWidth = st.lineWidth;
+                    this.font = st.font; this.textBaseline = st.textBaseline; this.textAlign = st.textAlign;
+                    tx = st.tx; ty = st.ty; sx = st.sx; sy = st.sy;
+                },
+                translate(x, y) { tx += (Number(x) || 0) * sx; ty += (Number(y) || 0) * sy; },
+                scale(x, y) { sx *= Number(x) || 1; sy *= Number(y) || 1; },
+                setTransform(a, _b, _c, d, e, f) { sx = Number(a) || 1; sy = Number(d) || 1; tx = Number(e) || 0; ty = Number(f) || 0; },
+                resetTransform() { tx = 0; ty = 0; sx = 1; sy = 1; },
+                clearRect(x, y, rw, rh) {
+                    const x0 = Math.max(0, Math.floor((Number(x) || 0) * sx + tx));
+                    const y0 = Math.max(0, Math.floor((Number(y) || 0) * sy + ty));
+                    const x1 = Math.min(w, Math.ceil(((Number(x) || 0) + (Number(rw) || 0)) * sx + tx));
+                    const y1 = Math.min(h, Math.ceil(((Number(y) || 0) + (Number(rh) || 0)) * sy + ty));
+                    for (let py = y0; py < y1; py++) {
+                        buf.fill(0, (py * w + x0) * 4, (py * w + x1) * 4);
+                    }
+                    markDirty();
+                },
+                fillRect(x, y, rw, rh) {
+                    const col = parseColor(this.fillStyle);
+                    const ga = Math.max(0, Math.min(1, Number(this.globalAlpha)));
+                    const x0 = Math.max(0, Math.floor((Number(x) || 0) * sx + tx));
+                    const y0 = Math.max(0, Math.floor((Number(y) || 0) * sy + ty));
+                    const x1 = Math.min(w, Math.ceil(((Number(x) || 0) + (Number(rw) || 0)) * sx + tx));
+                    const y1 = Math.min(h, Math.ceil(((Number(y) || 0) + (Number(rh) || 0)) * sy + ty));
+                    for (let py = y0; py < y1; py++) {
+                        for (let px = x0; px < x1; px++) blendPx(px, py, col, ga);
+                    }
+                    markDirty();
+                },
+                strokeRect(x, y, rw, rh) {
+                    const col = parseColor(this.strokeStyle);
+                    const ga = Math.max(0, Math.min(1, Number(this.globalAlpha)));
+                    const lw = Math.max(1, Number(this.lineWidth) || 1);
+                    const x0 = (Number(x) || 0) * sx + tx, y0 = (Number(y) || 0) * sy + ty;
+                    const x1 = ((Number(x) || 0) + (Number(rw) || 0)) * sx + tx;
+                    const y1 = ((Number(y) || 0) + (Number(rh) || 0)) * sy + ty;
+                    drawLinePx(x0, y0, x1, y0, col, ga, lw);
+                    drawLinePx(x1, y0, x1, y1, col, ga, lw);
+                    drawLinePx(x1, y1, x0, y1, col, ga, lw);
+                    drawLinePx(x0, y1, x0, y0, col, ga, lw);
+                    markDirty();
+                },
+                beginPath() { path = []; },
+                moveTo(x, y) {
+                    curX = (Number(x) || 0) * sx + tx;
+                    curY = (Number(y) || 0) * sy + ty;
+                    path.push([[curX, curY]]);
+                },
+                lineTo(x, y) {
+                    curX = (Number(x) || 0) * sx + tx;
+                    curY = (Number(y) || 0) * sy + ty;
+                    if (path.length === 0) path.push([[curX, curY]]);
+                    else path[path.length - 1].push([curX, curY]);
+                },
+                closePath() {
+                    if (path.length > 0 && path[path.length - 1].length > 1) {
+                        const sub = path[path.length - 1];
+                        sub.push([sub[0][0], sub[0][1]]);
+                    }
+                },
+                rect(x, y, rw, rh) {
+                    const x0 = (Number(x) || 0) * sx + tx, y0 = (Number(y) || 0) * sy + ty;
+                    const x1 = ((Number(x) || 0) + (Number(rw) || 0)) * sx + tx;
+                    const y1 = ((Number(y) || 0) + (Number(rh) || 0)) * sy + ty;
+                    path.push([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]);
+                },
+                arc(cx, cy, r, startAngle, endAngle, ccw) {
+                    const a0 = Number(startAngle) || 0, a1 = Number(endAngle) || 0;
+                    const sweep = ccw ? a0 - a1 : a1 - a0;
+                    const steps = Math.max(12, Math.min(72, Math.ceil(Math.abs(sweep) * (Number(r) || 1) / 3)));
+                    const sub = path.length === 0 ? (path.push([]), path[0]) : path[path.length - 1];
+                    for (let i = 0; i <= steps; i++) {
+                        const ang = ccw ? a0 - (sweep * i) / steps : a0 + (sweep * i) / steps;
+                        sub.push([
+                            ((Number(cx) || 0) + Math.cos(ang) * (Number(r) || 0)) * sx + tx,
+                            ((Number(cy) || 0) + Math.sin(ang) * (Number(r) || 0)) * sy + ty
+                        ]);
+                    }
+                },
+                fill() {
+                    const col = parseColor(this.fillStyle);
+                    const ga = Math.max(0, Math.min(1, Number(this.globalAlpha)));
+                    for (let i = 0; i < path.length; i++) fillPoly(path[i], col, ga);
+                    markDirty();
+                },
+                stroke() {
+                    const col = parseColor(this.strokeStyle);
+                    const ga = Math.max(0, Math.min(1, Number(this.globalAlpha)));
+                    const lw = Math.max(1, Number(this.lineWidth) || 1);
+                    for (let i = 0; i < path.length; i++) {
+                        const sub = path[i];
+                        for (let j = 1; j < sub.length; j++) {
+                            drawLinePx(sub[j - 1][0], sub[j - 1][1], sub[j][0], sub[j][1], col, ga, lw);
+                        }
+                    }
+                    markDirty();
+                },
+                measureText(text) {
+                    const s = String(text || "");
+                    const pxMatch = String(this.font || "").match(/([\d.]+)px/);
+                    const size = pxMatch ? parseFloat(pxMatch[1]) : 10;
+                    return { width: s.length * size * 0.6 };
+                },
+                fillText(text, x, y) {
+                    const s = String(text || "");
+                    if (!s) return;
+                    const pxMatch = String(this.font || "").match(/([\d.]+)px/);
+                    const size = Math.max(6, Math.round(pxMatch ? parseFloat(pxMatch[1]) : 10));
+                    const gw = Math.max(3, Math.round(size * 0.55));
+                    const gap = Math.max(1, Math.round(size * 0.12));
+                    const col = parseColor(this.fillStyle);
+                    const ga = Math.max(0, Math.min(1, Number(this.globalAlpha)));
+                    const ox = Math.round((Number(x) || 0) * sx + tx);
+                    const oy = Math.round((Number(y) || 0) * sy + ty - size * 0.8);
+                    for (let i = 0; i < s.length; i++) {
+                        if (s[i] === " ") continue;
+                        const gx = ox + i * (gw + gap);
+                        for (let py = Math.max(0, oy); py < Math.min(h, oy + size); py++) {
+                            for (let px = Math.max(0, gx); px < Math.min(w, gx + gw); px++) {
+                                blendPx(px, py, col, ga * 0.85);
+                            }
+                        }
+                    }
+                    markDirty();
+                },
+                createImageData(iw, ih) {
+                    const width = Math.max(0, iw | 0), height = Math.max(0, ih | 0);
                     return { data: new Uint8ClampedArray(width * height * 4), width, height };
                 },
+                getImageData(x, y, rw, rh) {
+                    const x0 = x | 0, y0 = y | 0;
+                    const width = Math.max(0, rw | 0), height = Math.max(0, rh | 0);
+                    const out = new Uint8ClampedArray(width * height * 4);
+                    for (let py = 0; py < height; py++) {
+                        const sy = y0 + py;
+                        if (sy < 0 || sy >= h) continue;
+                        for (let px = 0; px < width; px++) {
+                            const sxp = x0 + px;
+                            if (sxp < 0 || sxp >= w) continue;
+                            const si = (sy * w + sxp) * 4;
+                            const di = (py * width + px) * 4;
+                            out[di] = buf[si]; out[di+1] = buf[si+1]; out[di+2] = buf[si+2]; out[di+3] = buf[si+3];
+                        }
+                    }
+                    return { data: out, width, height };
+                },
+                putImageData(img, dx, dy) {
+                    if (!img || !img.data) return;
+                    const iw = img.width | 0, ih = img.height | 0;
+                    const ox = dx | 0, oy = dy | 0;
+                    for (let py = 0; py < ih; py++) {
+                        const ty = oy + py;
+                        if (ty < 0 || ty >= h) continue;
+                        for (let px = 0; px < iw; px++) {
+                            const txp = ox + px;
+                            if (txp < 0 || txp >= w) continue;
+                            const si = (py * iw + px) * 4;
+                            const di = (ty * w + txp) * 4;
+                            buf[di] = img.data[si]; buf[di+1] = img.data[si+1]; buf[di+2] = img.data[si+2]; buf[di+3] = img.data[si+3];
+                        }
+                    }
+                    markDirty();
+                },
+                _encodePngDataUrl() {
+                    syncNow();
+                    const crcTable = new Uint32Array(256);
+                    for (let n = 0; n < 256; n++) {
+                        let c = n;
+                        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                        crcTable[n] = c >>> 0;
+                    }
+                    const crc32 = (arr) => {
+                        let c = 0xffffffff;
+                        for (let i = 0; i < arr.length; i++) c = crcTable[(c ^ arr[i]) & 0xff] ^ (c >>> 8);
+                        return (c ^ 0xffffffff) >>> 0;
+                    };
+                    const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+                    const chunk = (type, data) => {
+                        const out = new Uint8Array(12 + data.length);
+                        out.set(u32(data.length), 0);
+                        for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+                        out.set(data, 8);
+                        out.set(u32(crc32(out.subarray(4, 8 + data.length))), 8 + data.length);
+                        return out;
+                    };
+                    const stride = 1 + w * 4;
+                    const raw = new Uint8Array(stride * h);
+                    for (let y = 0; y < h; y++) {
+                        raw[y * stride] = 0;
+                        raw.set(buf.subarray(y * w * 4, (y + 1) * w * 4), y * stride + 1);
+                    }
+                    // Stored zlib stream (RFC 1950 + RFC 1951 type-0 blocks)
+                    const blocks = [];
+                    let adlerA = 1, adlerB = 0;
+                    for (let i = 0; i < raw.length; i++) {
+                        adlerA = (adlerA + raw[i]) % 65521;
+                        adlerB = (adlerB + adlerA) % 65521;
+                    }
+                    const adler = ((adlerB << 16) | adlerA) >>> 0;
+                    let zlen = 2 + 4;
+                    for (let off = 0; off < raw.length; off += 65535) {
+                        const len = Math.min(65535, raw.length - off);
+                        blocks.push([off + len >= raw.length ? 1 : 0, len, off]);
+                        zlen += 5 + len;
+                    }
+                    if (raw.length === 0) { blocks.push([1, 0, 0]); zlen += 5; }
+                    const zlib = new Uint8Array(zlen);
+                    zlib[0] = 0x78; zlib[1] = 0x01;
+                    let p = 2;
+                    for (const [fin, len, off] of blocks) {
+                        zlib[p++] = fin;
+                        zlib[p++] = len & 255; zlib[p++] = (len >>> 8) & 255;
+                        const nlen = (~len) & 65535;
+                        zlib[p++] = nlen & 255; zlib[p++] = (nlen >>> 8) & 255;
+                        zlib.set(raw.subarray(off, off + len), p);
+                        p += len;
+                    }
+                    zlib.set(u32(adler), p);
+                    const ihdr = new Uint8Array(13);
+                    ihdr.set(u32(w), 0); ihdr.set(u32(h), 4);
+                    ihdr[8] = 8; ihdr[9] = 6; // RGBA8
+                    const sig = new Uint8Array([137,80,78,71,13,10,26,10]);
+                    const c1 = chunk("IHDR", ihdr);
+                    const c2 = chunk("IDAT", zlib);
+                    const c3 = chunk("IEND", new Uint8Array(0));
+                    const png = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+                    let q = 0;
+                    png.set(sig, q); q += sig.length;
+                    png.set(c1, q); q += c1.length;
+                    png.set(c2, q); q += c2.length;
+                    png.set(c3, q);
+                    return "data:image/png;base64," + toBase64(png);
+                }
             };
-            return String(kind || "").toLowerCase() === "2d" ? ctx2d : null;
+            this._canvas2d = ctx2d;
+            return ctx2d;
+        }
+        toDataURL(type) {
+            if (String(this.tagName || "").toLowerCase() !== "canvas") return "";
+            const ctx = this.getContext("2d");
+            if (!ctx) return "";
+            if (!type || String(type).toLowerCase() === "image/png") return ctx._encodePngDataUrl();
+            return ctx._encodePngDataUrl();
         }
         get innerText() { return host.getText(getNodeId(this)); }
         set innerText(v) { this.textContent = v; }

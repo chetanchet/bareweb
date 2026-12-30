@@ -241,6 +241,58 @@ impl Default for Float {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+impl Default for Clear {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    Visible,
+    Hidden,
+    Clip,
+    Scroll,
+    Auto,
+}
+
+impl Default for Overflow {
+    fn default() -> Self {
+        Self::Visible
+    }
+}
+
+impl Overflow {
+    #[inline]
+    pub fn clips(self) -> bool {
+        !matches!(self, Overflow::Visible)
+    }
+
+    #[inline]
+    pub fn scrolls(self) -> bool {
+        matches!(self, Overflow::Scroll | Overflow::Auto)
+    }
+}
+
+/// Parsed `@font-face` rule referencing a downloadable or embedded font resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceRule {
+    /// Normalized lowercase family name (unquoted).
+    pub family: String,
+    /// Raw URL extracted from `src: url(...)`.
+    pub src_url: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
     Center,
@@ -412,6 +464,8 @@ pub struct ComputedStyle {
     pub background: Option<Color>,
     pub font_size: f32,
     pub font_family: FontFamily,
+    /// Optional first declared custom font-family name (lowercased, unquoted) for `@font-face`.
+    pub font_family_name: Option<String>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -447,6 +501,9 @@ pub struct ComputedStyle {
     pub border_spacing_v: f32,
     pub table_layout_fixed: bool,
     pub float: Float,
+    pub clear: Clear,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
     pub overflow_hidden: bool,
     /// True when `clip`/`clip-path` collapse the used paint area to ~0.
     pub clip_hidden: bool,
@@ -462,6 +519,8 @@ pub struct ComputedStyle {
     pub left: Option<CssLen>,
     pub z_index: Option<i32>,
     pub opacity: f32,
+    /// True when `isolation: isolate` creates a new stacking context.
+    pub isolation_isolate: bool,
     pub border_radius: CssLen,
     /// Flex/grid item `order` (default 0). Lower values are laid out first.
     pub order: i32,
@@ -493,6 +552,7 @@ impl Default for ComputedStyle {
             background: None,
             font_size: 16.0,
             font_family: FontFamily::SansSerif,
+            font_family_name: None,
             bold: false,
             italic: false,
             underline: false,
@@ -526,6 +586,9 @@ impl Default for ComputedStyle {
             border_spacing_v: 0.0,
             table_layout_fixed: false,
             float: Float::None,
+            clear: Clear::None,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
             overflow_hidden: false,
             clip_hidden: false,
             border_width: 0.0,
@@ -539,6 +602,7 @@ impl Default for ComputedStyle {
             left: None,
             z_index: None,
             opacity: 1.0,
+            isolation_isolate: false,
             border_radius: CssLen::Px(0.0),
             order: 0,
             text_transform: TextTransform::None,
@@ -570,6 +634,7 @@ pub(crate) enum AttrMatch {
     Exists,
     Equals(String),
     Includes(String),
+    DashPrefix(String),
     Prefix(String),
     Suffix(String),
     Contains(String),
@@ -580,14 +645,24 @@ pub(crate) enum PseudoClass {
     Root,
     Link,
     Visited,
+    Empty,
+    Checked,
+    Disabled,
+    Enabled,
     FirstChild,
     LastChild,
     OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
     NthChild { a: i32, b: i32 },
     NthLastChild { a: i32, b: i32 },
+    NthOfType { a: i32, b: i32 },
+    NthLastOfType { a: i32, b: i32 },
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
+    Has(Vec<ComplexSelector>),
 }
 
 #[derive(Clone, Debug)]
@@ -632,7 +707,7 @@ impl SimpleSelector {
         for pseudo in &self.pseudos {
             match pseudo {
                 PseudoClass::Where(_) => {}
-                PseudoClass::Not(list) | PseudoClass::Is(list) => {
+                PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Has(list) => {
                     let mut best = (0u32, 0u32, 0u32);
                     for sel in list {
                         let s = sel.specificity();
@@ -903,7 +978,7 @@ fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch, bool)> {
             raw = raw[..raw.len() - 2].trim();
         }
     }
-    let ops = ["~=", "^=", "$=", "*=", "="];
+    let ops = ["~=", "|=", "^=", "$=", "*=", "="];
     for op in ops {
         if let Some(pos) = raw.find(op) {
             let name = raw[..pos].trim().to_ascii_lowercase();
@@ -915,6 +990,7 @@ fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch, bool)> {
             let matcher = match op {
                 "=" => AttrMatch::Equals(val),
                 "~=" => AttrMatch::Includes(val),
+                "|=" => AttrMatch::DashPrefix(val),
                 "^=" => AttrMatch::Prefix(val),
                 "$=" => AttrMatch::Suffix(val),
                 "*=" => AttrMatch::Contains(val),
@@ -945,6 +1021,22 @@ fn apply_pseudo_class(sel: &mut SimpleSelector, name: &str, functional: Option<&
             sel.pseudos.push(PseudoClass::Visited);
             true
         }
+        "empty" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Empty);
+            true
+        }
+        "checked" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Checked);
+            true
+        }
+        "disabled" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Disabled);
+            true
+        }
+        "enabled" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::Enabled);
+            true
+        }
         "first-child" if functional.is_none() => {
             sel.pseudos.push(PseudoClass::FirstChild);
             true
@@ -955,6 +1047,18 @@ fn apply_pseudo_class(sel: &mut SimpleSelector, name: &str, functional: Option<&
         }
         "only-child" if functional.is_none() => {
             sel.pseudos.push(PseudoClass::OnlyChild);
+            true
+        }
+        "first-of-type" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::FirstOfType);
+            true
+        }
+        "last-of-type" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::LastOfType);
+            true
+        }
+        "only-of-type" if functional.is_none() => {
+            sel.pseudos.push(PseudoClass::OnlyOfType);
             true
         }
         "nth-child" => {
@@ -969,6 +1073,24 @@ fn apply_pseudo_class(sel: &mut SimpleSelector, name: &str, functional: Option<&
             if let Some(arg) = functional.and_then(parse_nth) {
                 sel.pseudos
                     .push(PseudoClass::NthLastChild { a: arg.0, b: arg.1 });
+                true
+            } else {
+                false
+            }
+        }
+        "nth-of-type" => {
+            if let Some(arg) = functional.and_then(parse_nth) {
+                sel.pseudos
+                    .push(PseudoClass::NthOfType { a: arg.0, b: arg.1 });
+                true
+            } else {
+                false
+            }
+        }
+        "nth-last-of-type" => {
+            if let Some(arg) = functional.and_then(parse_nth) {
+                sel.pseudos
+                    .push(PseudoClass::NthLastOfType { a: arg.0, b: arg.1 });
                 true
             } else {
                 false
@@ -1007,6 +1129,21 @@ fn apply_pseudo_class(sel: &mut SimpleSelector, name: &str, functional: Option<&
                     false
                 } else {
                     sel.pseudos.push(PseudoClass::Where(list));
+                    true
+                }
+            } else {
+                false
+            }
+        }
+        "has" => {
+            if let Some(arg) = functional {
+                let trimmed = arg.trim();
+                let cleaned = trimmed.strip_prefix('>').map(str::trim).unwrap_or(trimmed);
+                let list = parse_selector_list(cleaned);
+                if list.is_empty() {
+                    false
+                } else {
+                    sel.pseudos.push(PseudoClass::Has(list));
                     true
                 }
             } else {
@@ -1207,6 +1344,10 @@ fn attr_matches(actual: &str, matcher: &AttrMatch, insensitive: bool) -> bool {
             let needle = norm(v);
             left.split_ascii_whitespace().any(|w| w == needle)
         }
+        AttrMatch::DashPrefix(v) => {
+            let needle = norm(v);
+            left == needle || (left.starts_with(&needle) && left.as_bytes().get(needle.len()) == Some(&b'-'))
+        }
         AttrMatch::Prefix(v) => {
             let needle = norm(v);
             !needle.is_empty() && left.starts_with(&needle)
@@ -1235,11 +1376,39 @@ fn matches_pseudo(
             matches!(tag, "a" | "area" | "link")
                 && attrs.iter().any(|(k, v)| k == "href" && !v.is_empty())
         }
+        PseudoClass::Empty => doc.children(node_id).iter().all(|&cid| match doc.get(cid).map(|n| &n.kind) {
+            Some(NodeKind::Comment(_)) => true,
+            Some(NodeKind::Text(t)) => t.is_empty(),
+            _ => false,
+        }),
+        PseudoClass::Checked => {
+            (tag == "input"
+                && attrs.iter().any(|(k, v)| {
+                    k == "type" && (v.eq_ignore_ascii_case("checkbox") || v.eq_ignore_ascii_case("radio"))
+                })
+                && attrs.iter().any(|(k, _)| k == "checked"))
+                || (tag == "option" && attrs.iter().any(|(k, _)| k == "selected"))
+        }
+        PseudoClass::Disabled => {
+            matches!(tag, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")
+                && attrs.iter().any(|(k, _)| k == "disabled")
+        }
+        PseudoClass::Enabled => {
+            matches!(tag, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")
+                && !attrs.iter().any(|(k, _)| k == "disabled")
+        }
         PseudoClass::FirstChild => element_index(doc, node_id) == Some(1),
         PseudoClass::LastChild => {
-            element_index(doc, node_id) == element_sibling_count(doc, node_id) && element_sibling_count(doc, node_id).is_some()
+            element_index(doc, node_id) == element_sibling_count(doc, node_id)
+                && element_sibling_count(doc, node_id).is_some()
         }
         PseudoClass::OnlyChild => element_sibling_count(doc, node_id) == Some(1),
+        PseudoClass::FirstOfType => element_type_index(doc, node_id, tag) == Some(1),
+        PseudoClass::LastOfType => {
+            let count = element_type_sibling_count(doc, node_id, tag);
+            count.is_some() && element_type_index(doc, node_id, tag) == count
+        }
+        PseudoClass::OnlyOfType => element_type_sibling_count(doc, node_id, tag) == Some(1),
         PseudoClass::NthChild { a, b } => element_index(doc, node_id)
             .map(|idx| nth_matches(*a, *b, idx as i32))
             .unwrap_or(false),
@@ -1249,11 +1418,69 @@ fn matches_pseudo(
                 _ => false,
             }
         }
+        PseudoClass::NthOfType { a, b } => element_type_index(doc, node_id, tag)
+            .map(|idx| nth_matches(*a, *b, idx as i32))
+            .unwrap_or(false),
+        PseudoClass::NthLastOfType { a, b } => match (
+            element_type_index(doc, node_id, tag),
+            element_type_sibling_count(doc, node_id, tag),
+        ) {
+            (Some(idx), Some(count)) => nth_matches(*a, *b, (count - idx + 1) as i32),
+            _ => false,
+        },
         PseudoClass::Not(list) => !list.iter().any(|sel| matches_complex(doc, node_id, sel)),
         PseudoClass::Is(list) | PseudoClass::Where(list) => {
             list.iter().any(|sel| matches_complex(doc, node_id, sel))
         }
+        PseudoClass::Has(list) => has_matching_descendant(doc, node_id, list),
     }
+}
+
+fn has_matching_descendant(doc: &Document, root: NodeId, list: &[ComplexSelector]) -> bool {
+    let mut stack: Vec<NodeId> = doc.children(root).to_vec();
+    let mut visited = 0usize;
+    while let Some(cid) = stack.pop() {
+        visited += 1;
+        if visited > 1024 {
+            return false;
+        }
+        if matches!(doc.get(cid).map(|n| &n.kind), Some(NodeKind::Element { .. })) {
+            if list.iter().any(|sel| matches_complex(doc, cid, sel)) {
+                return true;
+            }
+        }
+        stack.extend_from_slice(doc.children(cid));
+    }
+    false
+}
+
+fn element_type_index(doc: &Document, node_id: NodeId, tag: &str) -> Option<usize> {
+    let parent = doc.parent(node_id)?;
+    let mut idx = 0usize;
+    for &cid in doc.children(parent) {
+        if let Some(NodeKind::Element { tag: t, .. }) = doc.get(cid).map(|n| &n.kind) {
+            if t == tag {
+                idx += 1;
+                if cid == node_id {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn element_type_sibling_count(doc: &Document, node_id: NodeId, tag: &str) -> Option<usize> {
+    let parent = doc.parent(node_id)?;
+    Some(
+        doc.children(parent)
+            .iter()
+            .filter(|&&cid| match doc.get(cid).map(|n| &n.kind) {
+                Some(NodeKind::Element { tag: t, .. }) => t == tag,
+                _ => false,
+            })
+            .count(),
+    )
 }
 
 fn nth_matches(a: i32, b: i32, index: i32) -> bool {
@@ -1327,17 +1554,23 @@ fn strip_css_comments(input: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn parse_stylesheet(css: &str, next_order: &mut u32, viewport_width: f32) -> Vec<Rule> {
+fn parse_stylesheet(
+    css: &str,
+    next_order: &mut u32,
+    viewport_width: f32,
+) -> (Vec<Rule>, Vec<FontFaceRule>) {
     let cleaned = strip_css_comments(css);
     let mut rules = Vec::new();
-    parse_stylesheet_block(&cleaned, next_order, &mut rules, viewport_width);
-    rules
+    let mut font_faces = Vec::new();
+    parse_stylesheet_block(&cleaned, next_order, &mut rules, &mut font_faces, viewport_width);
+    (rules, font_faces)
 }
 
 fn parse_stylesheet_block(
     css: &str,
     next_order: &mut u32,
     rules: &mut Vec<Rule>,
+    font_faces: &mut Vec<FontFaceRule>,
     viewport_width: f32,
 ) {
     let bytes = css.as_bytes();
@@ -1375,7 +1608,11 @@ fn parse_stylesheet_block(
                 // Apply screen/all media rules that match a desktop viewport.
                 // Mobile-only max-width queries (e.g. Hacker News at <=750px) stay inactive.
                 if header.starts_with("@media") && media_query_applies(&header, viewport_width) {
-                    parse_stylesheet_block(inner, next_order, rules, viewport_width);
+                    parse_stylesheet_block(inner, next_order, rules, font_faces, viewport_width);
+                } else if header == "@font-face" {
+                    if let Some(face) = parse_font_face(inner) {
+                        font_faces.push(face);
+                    }
                 }
                 i = (block_end + 1).min(len);
             } else if let Some(sp) = semi_pos {
@@ -1564,6 +1801,7 @@ struct WinnerMap {
     border_spacing: Option<(Priority, String)>,
     table_layout: Option<(Priority, String)>,
     float: Option<(Priority, String)>,
+    clear: Option<(Priority, String)>,
     overflow: Option<(Priority, String)>,
     overflow_x: Option<(Priority, String)>,
     overflow_y: Option<(Priority, String)>,
@@ -1583,6 +1821,7 @@ struct WinnerMap {
     left: Option<(Priority, String)>,
     z_index: Option<(Priority, String)>,
     opacity: Option<(Priority, String)>,
+    isolation: Option<(Priority, String)>,
     border_radius: Option<(Priority, String)>,
     order: Option<(Priority, String)>,
     text_transform: Option<(Priority, String)>,
@@ -1686,6 +1925,7 @@ impl WinnerMap {
             "border-spacing" => Self::set(&mut self.border_spacing, prio, v),
             "table-layout" => Self::set(&mut self.table_layout, prio, v),
             "float" => Self::set(&mut self.float, prio, v),
+            "clear" => Self::set(&mut self.clear, prio, v),
             "overflow" => Self::set(&mut self.overflow, prio, v),
             "overflow-x" => Self::set(&mut self.overflow_x, prio, v),
             "overflow-y" => Self::set(&mut self.overflow_y, prio, v),
@@ -1720,6 +1960,7 @@ impl WinnerMap {
             "left" => Self::set(&mut self.left, prio, v),
             "z-index" => Self::set(&mut self.z_index, prio, v),
             "opacity" => Self::set(&mut self.opacity, prio, v),
+            "isolation" => Self::set(&mut self.isolation, prio, v),
             "border-radius" => Self::set(&mut self.border_radius, prio, v),
             "order" => Self::set(&mut self.order, prio, v),
             other if other.starts_with("--") => {
@@ -1758,12 +1999,89 @@ fn expand_box_shorthand(val: &str) -> (Option<&str>, Option<&str>, Option<&str>,
     }
 }
 
+fn parse_font_face(block: &str) -> Option<FontFaceRule> {
+    let decls = parse_declarations(block);
+    let mut family: Option<String> = None;
+    let mut src_url: Option<String> = None;
+    let mut bold = false;
+    let mut italic = false;
+
+    for d in decls {
+        match d.property.as_str() {
+            "font-family" => {
+                let name = strip_quotes(d.value.trim()).trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    family = Some(name);
+                }
+            }
+            "src" => {
+                if let Some(url) = extract_font_src_url(&d.value) {
+                    src_url = Some(url);
+                }
+            }
+            "font-weight" => {
+                let w = d.value.trim().to_ascii_lowercase();
+                if w == "bold" || w == "bolder" {
+                    bold = true;
+                } else if let Ok(n) = w.parse::<u32>() {
+                    bold = n >= 600;
+                }
+            }
+            "font-style" => {
+                let st = d.value.trim().to_ascii_lowercase();
+                italic = st == "italic" || st.starts_with("oblique");
+            }
+            _ => {}
+        }
+    }
+
+    Some(FontFaceRule {
+        family: family?,
+        src_url: src_url?,
+        bold,
+        italic,
+    })
+}
+
+fn extract_font_src_url(src: &str) -> Option<String> {
+    let mut rest = src;
+    let mut fallback: Option<String> = None;
+    while let Some(pos) = rest.to_ascii_lowercase().find("url(") {
+        let after = &rest[pos + 4..];
+        let end = after.find(')')?;
+        let raw_url = strip_quotes(after[..end].trim()).trim();
+        let next = &after[end + 1..];
+        // Prefer TrueType/OpenType sources over WOFF/WOFF2 because FreeType loads TTF/OTF directly.
+        let lower_url = raw_url.to_ascii_lowercase();
+        let is_ttf_otf = lower_url.ends_with(".ttf")
+            || lower_url.ends_with(".otf")
+            || lower_url.starts_with("data:font/ttf")
+            || lower_url.starts_with("data:font/otf")
+            || lower_url.starts_with("data:application/font-sfnt")
+            || next.trim_start().to_ascii_lowercase().starts_with("format(\"truetype\"")
+            || next.trim_start().to_ascii_lowercase().starts_with("format('truetype'")
+            || next.trim_start().to_ascii_lowercase().starts_with("format(\"opentype\"")
+            || next.trim_start().to_ascii_lowercase().starts_with("format('opentype'");
+        if !raw_url.is_empty() {
+            if is_ttf_otf {
+                return Some(raw_url.to_string());
+            }
+            if fallback.is_none() && !lower_url.ends_with(".woff2") && !lower_url.ends_with(".woff") {
+                fallback = Some(raw_url.to_string());
+            }
+        }
+        rest = next;
+    }
+    fallback
+}
+
 /// Applies user-agent defaults, external stylesheets, `<style>` elements, and inline
 /// `style="..."` attributes to every element node in `doc`.
 /// Pre-parsed stylesheet indexed by the rightmost compound selector for fast matching.
 #[derive(Clone, Debug)]
 pub struct CompiledStylesheet {
     rules: Vec<Rule>,
+    font_faces: Vec<FontFaceRule>,
     order_span: u32,
     by_id: HashMap<String, Vec<u32>>,
     by_class: HashMap<String, Vec<u32>>,
@@ -1776,7 +2094,7 @@ pub struct CompiledStylesheet {
 impl CompiledStylesheet {
     pub fn compile(css: &str, viewport_width: f32) -> Self {
         let mut next_order = 1u32;
-        let rules = parse_stylesheet(css, &mut next_order, viewport_width);
+        let (rules, font_faces) = parse_stylesheet(css, &mut next_order, viewport_width);
         let order_span = next_order.saturating_sub(1);
         let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
         let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
@@ -1804,6 +2122,7 @@ impl CompiledStylesheet {
 
         Self {
             rules,
+            font_faces,
             order_span,
             by_id,
             by_class,
@@ -1814,7 +2133,11 @@ impl CompiledStylesheet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.font_faces.is_empty()
+    }
+
+    pub fn font_faces(&self) -> &[FontFaceRule] {
+        &self.font_faces
     }
 }
 
@@ -1904,11 +2227,17 @@ fn apply_styles_from_roots(
     let mut sheet_offsets: Vec<u32> = Vec::with_capacity(total_sheets);
     let mut next_order = 0u32;
     let mut max_rules = 0usize;
+    doc.font_faces.clear();
     for s in external_sheets.iter().copied().chain(inline_sheets.iter()) {
         sheet_offsets.push(next_order);
         next_order = next_order.saturating_add(s.order_span);
         if s.rules.len() > max_rules {
             max_rules = s.rules.len();
+        }
+        for face in &s.font_faces {
+            if !doc.font_faces.iter().any(|existing| existing == face) {
+                doc.font_faces.push(face.clone());
+            }
         }
     }
     next_order = next_order.saturating_add(1);
@@ -2067,6 +2396,7 @@ fn ua_default_style(tag: &str, parent: &ComputedStyle, hidden_attr: bool) -> Com
         background: None,
         font_size: parent.font_size,
         font_family: parent.font_family,
+        font_family_name: parent.font_family_name.clone(),
         bold: parent.bold,
         italic: parent.italic,
         underline: parent.underline,
@@ -2323,6 +2653,16 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
         if let Some(fam) = parse_font_family(val) {
             style.font_family = fam;
         }
+        style.font_family_name = val
+            .split(',')
+            .map(|part| strip_quotes(part.trim()).trim().to_ascii_lowercase())
+            .find(|name| {
+                !name.is_empty()
+                    && !matches!(
+                        name.as_str(),
+                        "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-sans-serif" | "ui-serif" | "ui-monospace"
+                    )
+            });
     }
     if let Some((_, val)) = &w.font_weight {
         let v = val.trim();
@@ -2590,26 +2930,52 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             style.float = Float::None;
         }
     }
-    let overflow_hidden = |raw: &str| {
+    if let Some((_, v)) = &w.clear {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("left") {
+            style.clear = Clear::Left;
+        } else if t.eq_ignore_ascii_case("right") {
+            style.clear = Clear::Right;
+        } else if t.eq_ignore_ascii_case("both") {
+            style.clear = Clear::Both;
+        } else if t.eq_ignore_ascii_case("none") {
+            style.clear = Clear::None;
+        }
+    }
+    let parse_overflow = |raw: &str| -> Option<Overflow> {
         let t = raw.trim();
-        t.eq_ignore_ascii_case("hidden")
-            || t.eq_ignore_ascii_case("clip")
-            || t.eq_ignore_ascii_case("scroll")
-            || t.eq_ignore_ascii_case("auto")
+        if t.eq_ignore_ascii_case("visible") {
+            Some(Overflow::Visible)
+        } else if t.eq_ignore_ascii_case("hidden") {
+            Some(Overflow::Hidden)
+        } else if t.eq_ignore_ascii_case("clip") {
+            Some(Overflow::Clip)
+        } else if t.eq_ignore_ascii_case("scroll") {
+            Some(Overflow::Scroll)
+        } else if t.eq_ignore_ascii_case("auto") {
+            Some(Overflow::Auto)
+        } else {
+            None
+        }
     };
     if let Some((_, v)) = &w.overflow {
-        style.overflow_hidden = overflow_hidden(v);
+        let mut parts = v.split_ascii_whitespace();
+        if let Some(first) = parts.next().and_then(parse_overflow) {
+            style.overflow_x = first;
+            style.overflow_y = parts.next().and_then(parse_overflow).unwrap_or(first);
+        }
     }
     if let Some((_, v)) = &w.overflow_x {
-        if overflow_hidden(v) {
-            style.overflow_hidden = true;
+        if let Some(ov) = parse_overflow(v) {
+            style.overflow_x = ov;
         }
     }
     if let Some((_, v)) = &w.overflow_y {
-        if overflow_hidden(v) {
-            style.overflow_hidden = true;
+        if let Some(ov) = parse_overflow(v) {
+            style.overflow_y = ov;
         }
     }
+    style.overflow_hidden = style.overflow_x.clips() || style.overflow_y.clips();
     if let Some((_, v)) = &w.clip {
         if clip_rect_hides(v) {
             style.clip_hidden = true;
@@ -2678,6 +3044,14 @@ fn apply_winners(style: &mut ComputedStyle, w: &WinnerMap, parent_font_size: f32
             if n.is_finite() {
                 style.opacity = n.clamp(0.0, 1.0);
             }
+        }
+    }
+    if let Some((_, v)) = &w.isolation {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("isolate") {
+            style.isolation_isolate = true;
+        } else if t.eq_ignore_ascii_case("auto") {
+            style.isolation_isolate = false;
         }
     }
     if let Some((_, v)) = &w.border_radius {
@@ -4263,5 +4637,64 @@ mod tests {
         let w = doc.get(doc.query_selector("#w").unwrap()).unwrap().computed().unwrap();
         assert_eq!(w.max_width, Some(960.0));
         assert!(w.margin_left_auto && w.margin_right_auto);
+    }
+
+    #[test]
+    fn parses_clear_overflow_axes_isolation_and_font_face() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                @font-face {
+                    font-family: "DemoSans";
+                    src: url("/fonts/demo.woff2") format("woff2"), url("/fonts/demo.ttf") format("truetype");
+                    font-weight: 700;
+                }
+                #c { clear: both; overflow: hidden auto; isolation: isolate; font-family: "DemoSans", sans-serif; }
+            </style></head>
+            <body><div id="c"><span id="inner">hi</span></div></body></html>"#,
+        );
+        apply_styles(&mut doc, &[]);
+        assert_eq!(doc.font_faces.len(), 1);
+        assert_eq!(doc.font_faces[0].family, "demosans");
+        assert_eq!(doc.font_faces[0].src_url, "/fonts/demo.ttf");
+        assert!(doc.font_faces[0].bold);
+
+        let c = doc.get(doc.query_selector("#c").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(c.clear, Clear::Both);
+        assert_eq!(c.overflow_x, Overflow::Hidden);
+        assert_eq!(c.overflow_y, Overflow::Auto);
+        assert!(c.overflow_hidden);
+        assert!(c.isolation_isolate);
+        assert_eq!(c.font_family_name.as_deref(), Some("demosans"));
+
+        let inner = doc.get(doc.query_selector("#inner").unwrap()).unwrap().computed().unwrap();
+        assert_eq!(inner.font_family_name.as_deref(), Some("demosans"));
+    }
+
+    #[test]
+    fn matches_advanced_selectors_has_empty_of_type_form_states_and_dash_attr() {
+        let doc = parse_html(
+            r#"<html><body>
+                <div id="card"><span class="hit">x</span></div>
+                <div id="plain"></div>
+                <p id="p1" lang="en-US">1</p>
+                <span id="s1">s</span>
+                <p id="p2" lang="en">2</p>
+                <p id="p3" lang="fr">3</p>
+                <input id="chk" type="checkbox" checked />
+                <input id="dis" type="text" disabled />
+                <input id="en" type="text" />
+            </body></html>"#,
+        );
+        assert_eq!(doc.query_selector("div:has(span.hit)"), doc.query_selector("#card"));
+        assert_eq!(doc.query_selector("div:empty"), doc.query_selector("#plain"));
+        assert_eq!(doc.query_selector("p:first-of-type"), doc.query_selector("#p1"));
+        assert_eq!(doc.query_selector("p:nth-of-type(2)"), doc.query_selector("#p2"));
+        assert_eq!(doc.query_selector("p:last-of-type"), doc.query_selector("#p3"));
+        assert_eq!(doc.query_selector("body > span:only-of-type"), doc.query_selector("#s1"));
+        assert_eq!(doc.query_selector("p:nth-last-of-type(2)"), doc.query_selector("#p2"));
+        assert_eq!(doc.query_selector_all(r#"[lang|="en"]"#).len(), 2);
+        assert_eq!(doc.query_selector("input:checked"), doc.query_selector("#chk"));
+        assert_eq!(doc.query_selector("input:disabled"), doc.query_selector("#dis"));
+        assert_eq!(doc.query_selector_all("input:enabled").len(), 2);
     }
 }
