@@ -20,6 +20,55 @@ pub use layout::{
     LayoutResult, RenderCommand, StickyLayer,
 };
 
+/// Returns true when compiled with `--features visual` and system fonts are available.
+#[inline]
+pub fn visual_fonts_enabled() -> bool {
+    #[cfg(feature = "visual")]
+    {
+        visual::fonts_available()
+    }
+    #[cfg(not(feature = "visual"))]
+    {
+        false
+    }
+}
+
+/// Registers downloaded TTF/OTF web font bytes for `@font-face` under `--features visual`.
+#[inline]
+pub fn register_font_face(family: &str, bold: bool, bytes: &[u8]) -> bool {
+    #[cfg(feature = "visual")]
+    {
+        visual::register_font_face(family, bold, bytes)
+    }
+    #[cfg(not(feature = "visual"))]
+    {
+        let _ = (family, bold, bytes);
+        false
+    }
+}
+
+/// Clears all registered `@font-face` memory faces (no-op without `--features visual`).
+#[inline]
+pub fn clear_font_faces() {
+    #[cfg(feature = "visual")]
+    {
+        visual::clear_font_faces();
+    }
+}
+
+/// Returns the number of registered `@font-face` memory faces.
+#[inline]
+pub fn font_face_count() -> usize {
+    #[cfg(feature = "visual")]
+    {
+        visual::font_face_count()
+    }
+    #[cfg(not(feature = "visual"))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1728,5 +1777,83 @@ line2</pre>
         if let (Some(a), Some(b)) = (jan_y, nov_y) {
             assert!(b > a + 8, "date rows should not overlap: jan_y={a} nov_y={b}");
         }
+    }
+
+    #[test]
+    fn clear_both_pushes_block_below_active_floats_and_overflow_scroll_draws_scrollbar() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                body { margin: 0; }
+                .fl { float: left; width: 120px; height: 80px; background: #112233; }
+                .fr { float: right; width: 120px; height: 110px; background: #223344; }
+                .cleared { clear: both; height: 20px; }
+                .scroller { width: 200px; height: 40px; overflow-y: scroll; }
+            </style></head>
+            <body>
+                <div id="fl" class="fl">L</div>
+                <div id="fr" class="fr">R</div>
+                <div id="clr" class="cleared">after</div>
+                <div id="scr" class="scroller"><p>line 1</p><p>line 2</p><p>line 3</p><p>line 4</p></div>
+            </body></html>"#,
+        );
+        bareweb_dom::apply_styles(&mut doc, &[]);
+        let layout = layout_document(&doc, 400, 300);
+        let fr = box_by_id(&doc, &layout, "fr");
+        let clr = box_by_id(&doc, &layout, "clr");
+        assert!(
+            clr.y >= fr.y + fr.height,
+            "clear:both box should start below tallest float: fr_bottom={} clr_y={}",
+            fr.y + fr.height,
+            clr.y
+        );
+        let scr = box_by_id(&doc, &layout, "scr");
+        assert_eq!(scr.height, 40, "overflow-y:scroll should cap box height at 40px");
+        let has_scrollbar = layout.commands.iter().any(|cmd| matches!(
+            cmd,
+            RenderCommand::FillRect { x, w, .. } if *w == 6 && *x >= scr.x + scr.width - 10
+        ));
+        assert!(has_scrollbar, "overflow-y:scroll container should emit scrollbar track");
+    }
+
+    #[test]
+    fn negative_z_index_paints_behind_in_flow_and_canvas_blits_rgba_buffer() {
+        let mut doc = parse_html(
+            r#"<html><head><style>
+                body { margin: 0; background: #ffffff; }
+                #back { position: absolute; top: 0; left: 0; width: 100px; height: 100px; z-index: -1; background: #ff0000; }
+                #front { position: relative; background: #00ff00; width: 100px; height: 100px; }
+            </style></head>
+            <body>
+                <div id="back"></div>
+                <div id="front">fg</div>
+                <canvas id="cv" width="4" height="4"></canvas>
+            </body></html>"#,
+        );
+        bareweb_dom::apply_styles(&mut doc, &[]);
+        let cv_id = doc.query_selector("#cv").unwrap();
+        let mut px = vec![0u8; 4 * 4 * 4];
+        for chunk in px.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&[56, 189, 248, 255]);
+        }
+        doc.set_canvas_buffer(cv_id, 4, 4, px);
+
+        let layout = layout_document(&doc, 300, 300);
+        let red_idx = layout.commands.iter().position(|c| matches!(
+            c,
+            RenderCommand::FillRect { color, .. } if *color == Color { r: 255, g: 0, b: 0, a: 255 }
+        ));
+        let green_idx = layout.commands.iter().position(|c| matches!(
+            c,
+            RenderCommand::FillRect { color, .. } if *color == Color { r: 0, g: 255, b: 0, a: 255 }
+        ));
+        assert!(
+            matches!((red_idx, green_idx), (Some(r), Some(g)) if r < g),
+            "z-index:-1 red layer ({red_idx:?}) should paint before in-flow green layer ({green_idx:?})"
+        );
+        let has_canvas_blit = layout.commands.iter().any(|c| matches!(
+            c,
+            RenderCommand::BlitImage { src_w: 4, src_h: 4, .. }
+        ));
+        assert!(has_canvas_blit, "populated <canvas> should emit BlitImage");
     }
 }

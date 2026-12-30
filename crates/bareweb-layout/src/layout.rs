@@ -3,8 +3,8 @@
 //! that map GUI clicks directly back to `bareweb_dom::NodeId`s.
 
 use bareweb_dom::{
-    AlignItems, AlignSelf, BoxSizing, Color, ComputedStyle, Display, Document, FlexBasis, Float,
-    FontFamily, NodeId, NodeKind, Position, TextAlign, TextTransform,
+    AlignItems, AlignSelf, BoxSizing, Clear, Color, ComputedStyle, Display, Document, FlexBasis,
+    Float, FontFamily, NodeId, NodeKind, Position, TextAlign, TextTransform,
 };
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::framebuffer::Framebuffer;
@@ -229,6 +229,27 @@ struct InlineRun {
     hit_node: Option<NodeId>,
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FloatBox {
+    pub(crate) side: Float,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+}
+
+impl FloatBox {
+    #[inline]
+    fn bottom(self) -> i32 {
+        self.y.saturating_add(self.h)
+    }
+
+    #[inline]
+    fn right(self) -> i32 {
+        self.x.saturating_add(self.w)
+    }
+}
+
 pub(crate) struct Layouter<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) images: &'a ImageStore,
@@ -237,10 +258,8 @@ pub(crate) struct Layouter<'a> {
     pub(crate) boxes: Vec<LayoutBox>,
     pub(crate) content_height: i32,
     pub(crate) shrink_to_fit: bool,
-    /// Occupied left/right float widths for the current block formatting context.
-    pub(crate) float_left: i32,
-    pub(crate) float_right: i32,
-    pub(crate) float_bottom: i32,
+    /// Active left/right float exclusion boxes for the current block formatting context.
+    pub(crate) floats: Vec<FloatBox>,
     pub(crate) last_cell_used_width: i32,
     pub(crate) viewport_w: i32,
     pub(crate) viewport_h: i32,
@@ -266,9 +285,7 @@ impl<'a> Layouter<'a> {
             boxes: Vec::new(),
             content_height: 0,
             shrink_to_fit: false,
-            float_left: 0,
-            float_right: 0,
-            float_bottom: 0,
+            floats: Vec::new(),
             last_cell_used_width: 0,
             viewport_w,
             viewport_h,
@@ -428,6 +445,12 @@ impl<'a> Layouter<'a> {
                             inline_ctx.reset(*cursor_y);
                             continue;
                         }
+                        "canvas" => {
+                            inline_ctx.flush_all(self, cursor_y);
+                            self.layout_canvas(child_id, x, avail_w, cursor_y);
+                            inline_ctx.reset(*cursor_y);
+                            continue;
+                        }
                         _ => {}
                     }
 
@@ -483,6 +506,7 @@ impl<'a> Layouter<'a> {
                         }
                         _ => {
                             inline_ctx.flush_all(self, cursor_y);
+                            self.apply_clear(computed.clear, cursor_y);
                             if computed.float != Float::None {
                                 self.layout_float(
                                     child_id,
@@ -514,20 +538,65 @@ impl<'a> Layouter<'a> {
         }
 
         inline_ctx.flush_all(self, cursor_y);
-        if *cursor_y < self.float_bottom {
-            *cursor_y = self.float_bottom;
+        let fb = self.float_bottom_for(Clear::Both);
+        if *cursor_y < fb {
+            *cursor_y = fb;
         }
     }
 
-    fn flow_box(&self, x: i32, avail_w: i32, y: i32) -> (i32, i32) {
-        if y < self.float_bottom {
-            let left = self.float_left;
-            let right = self.float_right;
-            let w = (avail_w - left - right).max(GLYPH_WIDTH as i32);
-            (x + left, w)
-        } else {
-            (x, avail_w)
+    fn float_bottom_for(&self, clear: Clear) -> i32 {
+        let mut bottom = i32::MIN;
+        for f in &self.floats {
+            let matches = match clear {
+                Clear::None => false,
+                Clear::Left => f.side == Float::Left,
+                Clear::Right => f.side == Float::Right,
+                Clear::Both => true,
+            };
+            if matches {
+                bottom = bottom.max(f.bottom());
+            }
         }
+        if bottom == i32::MIN {
+            0
+        } else {
+            bottom
+        }
+    }
+
+    fn apply_clear(&self, clear: Clear, cursor_y: &mut i32) {
+        if clear == Clear::None || self.floats.is_empty() {
+            return;
+        }
+        let target = self.float_bottom_for(clear);
+        if *cursor_y < target {
+            *cursor_y = target;
+        }
+    }
+
+    fn flow_band(&self, x: i32, avail_w: i32, y: i32, band_h: i32) -> (i32, i32) {
+        let band_bottom = y.saturating_add(band_h.max(1));
+        let mut left_edge = x;
+        let mut right_edge = x.saturating_add(avail_w);
+        for f in &self.floats {
+            if f.y < band_bottom && f.bottom() > y {
+                match f.side {
+                    Float::Left => {
+                        left_edge = left_edge.max(f.right());
+                    }
+                    Float::Right => {
+                        right_edge = right_edge.min(f.x);
+                    }
+                    Float::None => {}
+                }
+            }
+        }
+        let w = (right_edge - left_edge).max(GLYPH_WIDTH as i32);
+        (left_edge, w)
+    }
+
+    fn flow_box(&self, x: i32, avail_w: i32, y: i32) -> (i32, i32) {
+        self.flow_band(x, avail_w, y, 1)
     }
 
     fn layout_float(
@@ -537,35 +606,71 @@ impl<'a> Layouter<'a> {
         computed: &ComputedStyle,
         parent_x: i32,
         parent_w: i32,
-        y: i32,
+        start_y: i32,
         style: &TextStyle,
     ) {
         let specified = resolve_used_width(computed, parent_w);
-        let float_w = specified.unwrap_or((parent_w / 2).max(40)).min(parent_w).max(GLYPH_WIDTH as i32);
-        let x = if computed.float == Float::Right {
-            parent_x + parent_w - self.float_right - float_w
-        } else {
-            parent_x + self.float_left
-        };
-        let mut fy = y;
+        let float_w = specified
+            .unwrap_or((parent_w / 2).max(40))
+            .min(parent_w)
+            .max(GLYPH_WIDTH as i32);
+
+        // Shift down until float_w fits horizontally beside active floats at `fy`.
+        let mut fy = start_y;
+        let place_x;
+        let mut attempts = 0usize;
+        loop {
+            let (band_x, band_w) = self.flow_band(parent_x, parent_w, fy, 1);
+            if float_w <= band_w || self.floats.is_empty() || attempts > 32 {
+                place_x = if computed.float == Float::Right {
+                    (band_x + band_w - float_w).max(parent_x)
+                } else {
+                    band_x
+                };
+                break;
+            }
+            let next_y = self
+                .floats
+                .iter()
+                .filter(|f| f.bottom() > fy)
+                .map(|f| f.bottom())
+                .min();
+            match next_y {
+                Some(ny) if ny > fy => fy = ny,
+                _ => {
+                    place_x = if computed.float == Float::Right {
+                        parent_x + parent_w - float_w
+                    } else {
+                        parent_x
+                    };
+                    break;
+                }
+            }
+            attempts += 1;
+        }
+
+        let mut end_y = fy;
         let prev = self.shrink_to_fit;
         self.shrink_to_fit = specified.is_none();
-        self.layout_block(node_id, tag, computed, x, float_w, &mut fy, style);
+        self.layout_block(node_id, tag, computed, place_x, float_w, &mut end_y, style);
         self.shrink_to_fit = prev;
-        let used_w = self
+
+        let (used_x, used_w, used_h) = self
             .boxes
             .iter()
             .rev()
             .find(|b| b.node_id == node_id)
-            .map(|b| b.width)
-            .unwrap_or(float_w);
-        if computed.float == Float::Right {
-            self.float_right += used_w;
-        } else {
-            self.float_left += used_w;
-        }
-        self.float_bottom = self.float_bottom.max(fy);
-        self.note_bottom(fy);
+            .map(|b| (b.x, b.width, b.height.max(end_y - fy)))
+            .unwrap_or((place_x, float_w, (end_y - fy).max(0)));
+
+        self.floats.push(FloatBox {
+            side: computed.float,
+            x: used_x,
+            y: fy,
+            w: used_w,
+            h: used_h,
+        });
+        self.note_bottom(fy + used_h);
     }
 
     fn collect_inline_element(
@@ -894,10 +999,7 @@ impl<'a> Layouter<'a> {
         let content_w = (box_w - pl - pr - bullet_indent).max(GLYPH_WIDTH as i32);
         let mut inner_y = box_top + pt;
 
-        let saved_floats = (self.float_left, self.float_right, self.float_bottom);
-        self.float_left = 0;
-        self.float_right = 0;
-        self.float_bottom = 0;
+        let saved_floats = std::mem::take(&mut self.floats);
 
         // Draw crisp bullet square for list items.
         if is_list_item {
@@ -922,12 +1024,11 @@ impl<'a> Layouter<'a> {
         } else {
             self.layout_children(node_id, content_x, content_w, &mut inner_y, style);
         }
-        if inner_y < self.float_bottom {
-            inner_y = self.float_bottom;
+        let fb = self.float_bottom_for(Clear::Both);
+        if inner_y < fb {
+            inner_y = fb;
         }
-        self.float_left = saved_floats.0;
-        self.float_right = saved_floats.1;
-        self.float_bottom = saved_floats.2;
+        self.floats = saved_floats;
 
         if computed.display.is_table() {
             if let Some(b) = self.boxes.iter().rev().find(|b| b.node_id == node_id) {
@@ -946,19 +1047,121 @@ impl<'a> Layouter<'a> {
             }
         }
 
-        let mut box_h = (inner_y + pb) - box_top;
-        if let Some(h) = resolve_used_height(computed, self.viewport_h) {
-            let used_h = used_border_box_size(h, pt + pb, border, computed.box_sizing);
-            if used_h > 0 {
+        let natural_h = (inner_y + pb) - box_top;
+        let mut box_h = natural_h;
+        let explicit_h = resolve_used_height(computed, self.viewport_h)
+            .map(|h| used_border_box_size(h, pt + pb, border, computed.box_sizing))
+            .or_else(|| computed.height.filter(|h| *h > 0.0).map(|h| h.round() as i32));
+        if let Some(used_h) = explicit_h.filter(|h| *h > 0) {
+            if computed.overflow_y.clips() {
+                box_h = used_h;
+            } else {
                 box_h = box_h.max(used_h);
             }
-        } else if let Some(h) = computed.height {
-            if h > 0.0 {
-                box_h = box_h.max(h.round() as i32);
-            }
+        }
+        let inner_cmd_start = bg_cmd_idx.map(|i| i + 1).unwrap_or(cmd_start);
+        if computed.overflow_x.clips() || computed.overflow_y.clips() {
+            let clip_x = if computed.overflow_x.clips() {
+                box_x
+            } else {
+                i32::MIN / 2
+            };
+            let clip_w = if computed.overflow_x.clips() {
+                box_w.max(0)
+            } else {
+                i32::MAX / 2
+            };
+            let clip_y = if computed.overflow_y.clips() {
+                box_top
+            } else {
+                i32::MIN / 2
+            };
+            let clip_h = if computed.overflow_y.clips() {
+                box_h.max(0)
+            } else {
+                i32::MAX / 2
+            };
+            clip_commands_and_hits(
+                &mut self.commands,
+                inner_cmd_start,
+                &mut self.hits,
+                hit_start,
+                clip_x,
+                clip_y,
+                clip_w,
+                clip_h,
+            );
         }
         if let Some(idx) = bg_cmd_idx {
             set_fill_geom(&mut self.commands[idx], None, None, None, Some(box_h.max(0)));
+        }
+
+        let needs_vbar = (computed.overflow_y == bareweb_dom::Overflow::Scroll
+            || (computed.overflow_y == bareweb_dom::Overflow::Auto && natural_h > box_h))
+            && box_w >= 14
+            && box_h >= 14;
+        if needs_vbar {
+            let bar_w = 6;
+            let bar_x = box_x + box_w - bar_w - border.max(0);
+            let track_y = box_top + border.max(0);
+            let track_h = (box_h - border.max(0) * 2).max(1);
+            self.commands.push(RenderCommand::FillRect {
+                x: bar_x,
+                y: track_y,
+                w: bar_w,
+                h: track_h,
+                color: Color { r: 226, g: 232, b: 240, a: 220 },
+            });
+            let ratio = if natural_h > box_h && natural_h > 0 {
+                (box_h as f32 / natural_h as f32).clamp(0.15, 1.0)
+            } else {
+                1.0
+            };
+            let thumb_h = ((track_h as f32) * ratio).round().max(12.0).min(track_h as f32) as i32;
+            self.commands.push(RenderCommand::FillRoundRect {
+                x: bar_x + 1,
+                y: track_y + 1,
+                w: (bar_w - 2).max(2),
+                h: (thumb_h - 2).max(4),
+                radius: 2,
+                color: Color { r: 100, g: 116, b: 139, a: 210 },
+            });
+        }
+        let natural_w = if computed.overflow_x.scrolls() {
+            self.used_right_from_skip(inner_cmd_start, hit_start, box_x, box_top, bg_cmd_idx) - box_x + pr
+        } else {
+            box_w
+        };
+        let needs_hbar = (computed.overflow_x == bareweb_dom::Overflow::Scroll
+            || (computed.overflow_x == bareweb_dom::Overflow::Auto && natural_w > box_w))
+            && box_w >= 14
+            && box_h >= 14;
+        if needs_hbar {
+            let bar_h = 6;
+            let bar_y = box_top + box_h - bar_h - border.max(0);
+            let track_x = box_x + border.max(0);
+            let track_w = (box_w - border.max(0) * 2 - if needs_vbar { 6 } else { 0 }).max(1);
+            self.commands.push(RenderCommand::FillRect {
+                x: track_x,
+                y: bar_y,
+                w: track_w,
+                h: bar_h,
+                color: Color { r: 226, g: 232, b: 240, a: 220 },
+            });
+            let ratio = if natural_w > box_w && natural_w > 0 {
+                (box_w as f32 / natural_w as f32).clamp(0.15, 1.0)
+            } else {
+                1.0
+            };
+            let thumb_w = ((track_w as f32) * ratio).round().max(12.0).min(track_w as f32) as i32;
+            self.commands.push(RenderCommand::FillRoundRect {
+                x: track_x + 1,
+                y: bar_y + 1,
+                w: (thumb_w - 2).max(4),
+                h: (bar_h - 2).max(2),
+                radius: 2,
+                color: Color { r: 100, g: 116, b: 139, a: 210 },
+            });
         }
 
         if radius > 0 && border > 0 {
@@ -1663,9 +1866,10 @@ impl<'a> Layouter<'a> {
         }
         let mut layers = std::mem::take(&mut self.pending_layers);
         layers.sort_by_key(|l| l.0);
-        // Rebuild command/hit lists: in-flow first, then positioned layers by z-index.
-        let mut new_commands = Vec::new();
-        let mut new_hits = Vec::new();
+        // Rebuild command/hit lists per CSS stacking order:
+        // root/body background -> negative z-index -> in-flow -> non-negative z-index.
+        let mut new_commands = Vec::with_capacity(self.commands.len());
+        let mut new_hits = Vec::with_capacity(self.hits.len());
         let mut taken_cmd = vec![false; self.commands.len()];
         let mut taken_hit = vec![false; self.hits.len()];
         for layer in &layers {
@@ -1680,7 +1884,30 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
+        let split_neg = layers.partition_point(|l| l.0 < 0);
+        let (neg_layers, pos_layers) = layers.split_at(split_neg);
+
+        // Preserve leading page/body background fill behind negative z-index layers.
+        let mut bg_prefix = 0usize;
         for (i, cmd) in self.commands.iter().enumerate() {
+            if taken_cmd[i] {
+                break;
+            }
+            if matches!(cmd, RenderCommand::FillRect { x: 0, y: 0, .. }) {
+                new_commands.push(cmd.clone());
+                bg_prefix = i + 1;
+                if bg_prefix >= 2 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        for layer in neg_layers {
+            new_commands.extend(self.commands[layer.1..layer.2].iter().cloned());
+            new_hits.extend(self.hits[layer.3..layer.4].iter().cloned());
+        }
+        for (i, cmd) in self.commands.iter().enumerate().skip(bg_prefix) {
             if !taken_cmd[i] {
                 new_commands.push(cmd.clone());
             }
@@ -1690,12 +1917,60 @@ impl<'a> Layouter<'a> {
                 new_hits.push(hit.clone());
             }
         }
-        for layer in layers {
+        for layer in pos_layers {
             new_commands.extend(self.commands[layer.1..layer.2].iter().cloned());
             new_hits.extend(self.hits[layer.3..layer.4].iter().cloned());
         }
         self.commands = new_commands;
         self.hits = new_hits;
+    }
+
+    fn layout_canvas(&mut self, node_id: NodeId, x: i32, avail_w: i32, cursor_y: &mut i32) {
+        let computed = self.doc.get(node_id).and_then(|n| n.computed());
+        let attr_w = parse_dim_attr(self.doc.attr(node_id, "width")).unwrap_or(300.0);
+        let attr_h = parse_dim_attr(self.doc.attr(node_id, "height")).unwrap_or(150.0);
+        let (w, h) = resolve_image_size(
+            Some(attr_w),
+            Some(attr_h),
+            computed.and_then(|c| c.width),
+            computed.and_then(|c| c.height),
+            attr_w.max(1.0).round() as u32,
+            attr_h.max(1.0).round() as u32,
+            avail_w,
+        );
+        let y = *cursor_y;
+        if let Some(bg) = computed.and_then(|c| c.background) {
+            self.commands.push(RenderCommand::FillRect {
+                x,
+                y,
+                w,
+                h,
+                color: bg,
+            });
+        }
+        if let Some(buf) = self.doc.canvas_buffer(node_id) {
+            let rgba: std::sync::Arc<[u8]> = std::sync::Arc::from(buf.rgba.as_slice());
+            self.commands.push(RenderCommand::BlitImage {
+                x,
+                y,
+                w,
+                h,
+                src_w: buf.width,
+                src_h: buf.height,
+                rgba,
+            });
+        } else {
+            self.commands.push(RenderCommand::StrokeRect {
+                x,
+                y,
+                w,
+                h,
+                color: Color { r: 203, g: 213, b: 225, a: 255 },
+            });
+        }
+        self.record_box(node_id, x, y, w, h);
+        *cursor_y = y + h;
+        self.note_bottom(*cursor_y);
     }
 
     fn layout_img(&mut self, node_id: NodeId, x: i32, avail_w: i32, cursor_y: &mut i32) {
@@ -2737,6 +3012,93 @@ fn apply_opacity_range(commands: &mut [RenderCommand], opacity: f32) {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_commands_and_hits(
+    commands: &mut Vec<RenderCommand>,
+    cmd_start: usize,
+    hits: &mut Vec<HitRegion>,
+    hit_start: usize,
+    clip_x: i32,
+    clip_y: i32,
+    clip_w: i32,
+    clip_h: i32,
+) {
+    let clip_r = clip_x.saturating_add(clip_w.max(0));
+    let clip_b = clip_y.saturating_add(clip_h.max(0));
+
+    let mut write = cmd_start;
+    for read in cmd_start..commands.len() {
+        let mut cmd = commands[read].clone();
+        let keep = match &mut cmd {
+            RenderCommand::FillRect { x, y, w, h, .. }
+            | RenderCommand::StrokeRect { x, y, w, h, .. }
+            | RenderCommand::FillRoundRect { x, y, w, h, .. }
+            | RenderCommand::StrokeRoundRect { x, y, w, h, .. }
+            | RenderCommand::BlitImage { x, y, w, h, .. } => {
+                let nx = (*x).max(clip_x);
+                let ny = (*y).max(clip_y);
+                let nr = x.saturating_add(*w).min(clip_r);
+                let nb = y.saturating_add(*h).min(clip_b);
+                if nr <= nx || nb <= ny {
+                    false
+                } else {
+                    *x = nx;
+                    *y = ny;
+                    *w = nr - nx;
+                    *h = nb - ny;
+                    true
+                }
+            }
+            RenderCommand::DrawText { x, y, scale, font_size, .. } => {
+                let est_h = if *font_size > 1.0 {
+                    (*font_size * 1.25).ceil() as i32
+                } else {
+                    (GLYPH_HEIGHT as i32) * ((*scale).max(1) as i32)
+                };
+                *x >= clip_x && *x < clip_r && *y < clip_b && y.saturating_add(est_h) > clip_y
+            }
+            RenderCommand::DrawLine { x0, y0, x1, y1, .. } => {
+                let min_x = (*x0).min(*x1);
+                let max_x = (*x0).max(*x1);
+                let min_y = (*y0).min(*y1);
+                let max_y = (*y0).max(*y1);
+                if max_x < clip_x || min_x >= clip_r || max_y < clip_y || min_y >= clip_b {
+                    false
+                } else {
+                    *x0 = (*x0).clamp(clip_x, clip_r);
+                    *x1 = (*x1).clamp(clip_x, clip_r);
+                    *y0 = (*y0).clamp(clip_y, clip_b);
+                    *y1 = (*y1).clamp(clip_y, clip_b);
+                    true
+                }
+            }
+        };
+        if keep {
+            commands[write] = cmd;
+            write += 1;
+        }
+    }
+    commands.truncate(write);
+
+    let mut hw = hit_start;
+    for hr in hit_start..hits.len() {
+        let mut h = hits[hr].clone();
+        let nx = h.x.max(clip_x);
+        let ny = h.y.max(clip_y);
+        let nr = h.x.saturating_add(h.w).min(clip_r);
+        let nb = h.y.saturating_add(h.h).min(clip_b);
+        if nr > nx && nb > ny {
+            h.x = nx;
+            h.y = ny;
+            h.w = nr - nx;
+            h.h = nb - ny;
+            hits[hw] = h;
+            hw += 1;
+        }
+    }
+    hits.truncate(hw);
 }
 
 fn inline_box_needs_atomic(computed: &ComputedStyle) -> bool {

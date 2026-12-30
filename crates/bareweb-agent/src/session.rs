@@ -1220,6 +1220,7 @@ impl BrowserSession {
     ) -> LayoutResult {
         #[cfg(feature = "visual")]
         {
+            self.load_document_web_fonts(doc, base_url);
             let images = self.load_document_images(doc, base_url);
             layout_document_with_images(doc, width, height, &images)
         }
@@ -1227,6 +1228,32 @@ impl BrowserSession {
         {
             let _ = base_url;
             layout_document(doc, width, height)
+        }
+    }
+
+    #[cfg(feature = "visual")]
+    fn load_document_web_fonts(&mut self, doc: &Document, base_url: &str) {
+        const MAX_WEB_FONTS: usize = 8;
+        const MAX_FONT_BYTES: usize = 2 * 1024 * 1024;
+        if doc.font_faces.is_empty() || !bareweb_layout::visual_fonts_enabled() {
+            return;
+        }
+        bareweb_layout::clear_font_faces();
+        let mut loaded = 0usize;
+        for face in &doc.font_faces {
+            if loaded >= MAX_WEB_FONTS {
+                break;
+            }
+            let resolved = resolve_url(base_url, &face.src_url);
+            if let Ok(resp) = self.client.fetch_subresource(&resolved, Some(base_url)) {
+                if (200..300).contains(&resp.status)
+                    && resp.body.len() >= 16
+                    && resp.body.len() <= MAX_FONT_BYTES
+                    && bareweb_layout::register_font_face(&face.family, face.bold, &resp.body)
+                {
+                    loaded += 1;
+                }
+            }
         }
     }
 

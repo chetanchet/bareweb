@@ -61,6 +61,14 @@ extern "C" {
         out_h: *mut c_int,
     ) -> c_int;
     fn bw_webp_available() -> c_int;
+    fn bw_register_font_face(
+        family: *const c_char,
+        bold: c_int,
+        data: *const c_uchar,
+        len: usize,
+    ) -> c_int;
+    fn bw_clear_font_faces();
+    fn bw_font_face_count() -> c_int;
     fn bw_free(p: *mut c_void);
     fn bw_bgra_premul_to_rgba(
         b: c_uchar,
@@ -124,6 +132,33 @@ fn family_code(family: FontFamily) -> c_int {
 pub fn fonts_available() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| unsafe { bw_visual_fonts_available() != 0 })
+}
+
+pub fn register_font_face(family: &str, bold: bool, bytes: &[u8]) -> bool {
+    let Some(c) = cstring(&family.to_ascii_lowercase()) else {
+        return false;
+    };
+    let _guard = font_lock();
+    let ok = unsafe { bw_register_font_face(c.as_ptr(), bold as c_int, bytes.as_ptr(), bytes.len()) != 0 };
+    if ok {
+        if let Ok(mut cache) = width_cache().lock() {
+            cache.clear();
+        }
+    }
+    ok
+}
+
+pub fn clear_font_faces() {
+    let _guard = font_lock();
+    unsafe { bw_clear_font_faces() };
+    if let Ok(mut cache) = width_cache().lock() {
+        cache.clear();
+    }
+}
+
+pub fn font_face_count() -> usize {
+    let _guard = font_lock();
+    unsafe { bw_font_face_count().max(0) as usize }
 }
 
 fn cstring(text: &str) -> Option<std::ffi::CString> {

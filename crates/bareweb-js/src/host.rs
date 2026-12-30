@@ -205,6 +205,7 @@ const OP_GET_ATTR_NAMES: c_int = 54;
 const OP_CREATE_DOCUMENT_FRAGMENT: c_int = 55;
 const OP_CREATE_HTML_DOCUMENT: c_int = 56;
 const OP_GET_COMPUTED_STYLE: c_int = 57;
+const OP_SET_CANVAS_RGBA: c_int = 58;
 
 pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
     let host = bw_new_object(ctx);
@@ -266,6 +267,7 @@ pub unsafe fn build_host_object(ctx: *mut JsContextRaw) -> JsVal {
         ("createDocumentFragment", 0, OP_CREATE_DOCUMENT_FRAGMENT),
         ("createHtmlDocument", 1, OP_CREATE_HTML_DOCUMENT),
         ("getComputedStyle", 2, OP_GET_COMPUTED_STYLE),
+        ("setCanvasRgba", 4, OP_SET_CANVAS_RGBA),
     ];
 
     for &(name, arity, op) in defs {
@@ -455,6 +457,26 @@ extern "C" fn native_dispatch(
                     .map(|style| computed_style_value(style, &prop))
                     .unwrap_or_default();
                 js_str(ctx, &value)
+            }
+            OP_SET_CANVAS_RGBA => {
+                let Some(id) = node_id_arg(ctx, args, 0) else {
+                    return bw_new_bool(ctx, 0);
+                };
+                let w = js_to_i32(ctx, arg(args, 1)).unwrap_or(0).max(0) as u32;
+                let h = js_to_i32(ctx, arg(args, 2)).unwrap_or(0).max(0) as u32;
+                if w == 0 || h == 0 || w > 1024 || h > 1024 {
+                    (*state.doc).clear_canvas_buffer(id);
+                    return bw_new_bool(ctx, 0);
+                }
+                let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                let b64 = js_to_string_lossy(ctx, arg(args, 3));
+                if let Some(rgba) = decode_base64(&b64, expected) {
+                    if rgba.len() == expected {
+                        (*state.doc).set_canvas_buffer(id, w, h, rgba);
+                        return bw_new_bool(ctx, 1);
+                    }
+                }
+                bw_new_bool(ctx, 0)
             }
             OP_DOCUMENT_ELEMENT => {
                 let id = (*state.doc)
@@ -1186,6 +1208,13 @@ fn parse_header_pairs_json(input: &str) -> Vec<(String, String)> {
 }
 
 fn computed_style_value(style: &ComputedStyle, prop: &str) -> String {
+    let ov_str = |ov: bareweb_dom::Overflow| match ov {
+        bareweb_dom::Overflow::Visible => "visible",
+        bareweb_dom::Overflow::Hidden => "hidden",
+        bareweb_dom::Overflow::Clip => "clip",
+        bareweb_dom::Overflow::Scroll => "scroll",
+        bareweb_dom::Overflow::Auto => "auto",
+    };
     match prop {
         "display" => style.display.as_css().to_string(),
         "visibility" => {
@@ -1205,16 +1234,81 @@ fn computed_style_value(style: &ComputedStyle, prop: &str) -> String {
             .height
             .map(|h| format!("{h}px"))
             .unwrap_or_else(|| "auto".into()),
-        "overflow" | "overflow-x" | "overflow-y" => {
-            if style.overflow_hidden {
-                "hidden".into()
+        "overflow" => {
+            if style.overflow_x == style.overflow_y {
+                ov_str(style.overflow_x).into()
             } else {
-                "visible".into()
+                format!("{} {}", ov_str(style.overflow_x), ov_str(style.overflow_y))
+            }
+        }
+        "overflow-x" => ov_str(style.overflow_x).into(),
+        "overflow-y" => ov_str(style.overflow_y).into(),
+        "float" => match style.float {
+            bareweb_dom::Float::None => "none",
+            bareweb_dom::Float::Left => "left",
+            bareweb_dom::Float::Right => "right",
+        }
+        .into(),
+        "clear" => match style.clear {
+            bareweb_dom::Clear::None => "none",
+            bareweb_dom::Clear::Left => "left",
+            bareweb_dom::Clear::Right => "right",
+            bareweb_dom::Clear::Both => "both",
+        }
+        .into(),
+        "isolation" => {
+            if style.isolation_isolate {
+                "isolate".into()
+            } else {
+                "auto".into()
             }
         }
         "opacity" => format!("{}", style.opacity),
         _ => String::new(),
     }
+}
+
+fn decode_base64(input: &str, max_out: usize) -> Option<Vec<u8>> {
+    #[inline]
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let est = (bytes.len() / 4) * 3;
+    if est > max_out.saturating_add(3) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(est.min(max_out));
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        if out.len() > max_out {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn parse_json_string(bytes: &[u8], i: &mut usize) -> Option<String> {

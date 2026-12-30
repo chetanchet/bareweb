@@ -31,6 +31,18 @@ static char g_fallback_paths[FALLBACK_FACE_CAP][512];
 static unsigned g_fallback_px[FALLBACK_FACE_CAP];
 static int g_fallback_count = 0;
 
+#define CUSTOM_FACE_CAP 16
+#define CUSTOM_FACE_MAX_BYTES (4u * 1024u * 1024u)
+typedef struct {
+    char family[128];
+    int bold;
+    FT_Byte *data;
+    FT_Face face;
+    unsigned px;
+} CustomFontFace;
+static CustomFontFace g_custom_faces[CUSTOM_FACE_CAP];
+static int g_custom_face_count = 0;
+
 #define GLYPH_CACHE_CAP 2048
 
 typedef struct {
@@ -506,6 +518,80 @@ int bw_draw_text(const char *utf8, float size_px, int bold, int family,
         pen_x += g->advance;
     }
     return 1;
+}
+
+static int ensure_ft_ready(void) {
+    if (!g_ready) {
+        if (FT_Init_FreeType(&g_ft)) return 0;
+        g_ready = 1;
+    }
+    return 1;
+}
+
+int bw_register_font_face(const char *family, int bold,
+                          const unsigned char *data, size_t len) {
+    if (!family || !*family || !data || len < 16 || len > CUSTOM_FACE_MAX_BYTES) {
+        return 0;
+    }
+    if (!ensure_ft_ready()) return 0;
+
+    char norm[128];
+    size_t flen = strlen(family);
+    if (flen >= sizeof(norm)) flen = sizeof(norm) - 1;
+    for (size_t i = 0; i < flen; i++) {
+        unsigned char c = (unsigned char)family[i];
+        norm[i] = (char)((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+    }
+    norm[flen] = '\0';
+
+    int target = -1;
+    for (int i = 0; i < g_custom_face_count; i++) {
+        if (g_custom_faces[i].bold == (bold ? 1 : 0) &&
+            strcmp(g_custom_faces[i].family, norm) == 0) {
+            target = i;
+            break;
+        }
+    }
+    if (target < 0) {
+        if (g_custom_face_count >= CUSTOM_FACE_CAP) return 0;
+        target = g_custom_face_count;
+    }
+
+    FT_Byte *copy = (FT_Byte *)malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, data, len);
+
+    FT_Face face = NULL;
+    if (FT_New_Memory_Face(g_ft, copy, (FT_Long)len, 0, &face) || !face) {
+        free(copy);
+        return 0;
+    }
+
+    if (target < g_custom_face_count) {
+        if (g_custom_faces[target].face) FT_Done_Face(g_custom_faces[target].face);
+        free(g_custom_faces[target].data);
+    } else {
+        g_custom_face_count++;
+    }
+    memcpy(g_custom_faces[target].family, norm, flen + 1);
+    g_custom_faces[target].bold = bold ? 1 : 0;
+    g_custom_faces[target].data = copy;
+    g_custom_faces[target].face = face;
+    g_custom_faces[target].px = 0;
+    return 1;
+}
+
+void bw_clear_font_faces(void) {
+    for (int i = 0; i < g_custom_face_count; i++) {
+        if (g_custom_faces[i].face) FT_Done_Face(g_custom_faces[i].face);
+        free(g_custom_faces[i].data);
+        memset(&g_custom_faces[i], 0, sizeof(g_custom_faces[i]));
+    }
+    g_custom_face_count = 0;
+}
+
+int bw_font_face_count(void) {
+    return g_custom_face_count;
 }
 
 int bw_decode_png(const unsigned char *data, size_t len,

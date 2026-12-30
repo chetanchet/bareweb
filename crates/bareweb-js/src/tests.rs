@@ -1188,3 +1188,47 @@ fn lazy_computed_style_cascades_on_demand_and_tracks_dirty() {
     // Final mutation was writing #after textContent, so styles_dirty should be true again.
     assert!(rt.styles_dirty());
 }
+
+#[test]
+fn canvas_2d_renders_and_syncs_and_computed_style_exposes_new_props() {
+    let mut rt = JsRuntime::new(JsConfig::default()).unwrap();
+    let mut client = make_client(true);
+    let mut doc = parse_html(
+        r##"<html><head><style>
+          #box { clear: left; overflow-x: hidden; overflow-y: scroll; isolation: isolate; }
+        </style></head><body>
+          <div id="box"></div>
+          <canvas id="c" width="8" height="8"></canvas>
+          <p id="out"></p>
+          <script>
+            const c = document.getElementById("c");
+            const ctx = c.getContext("2d");
+            ctx.fillStyle = "#38bdf8";
+            ctx.fillRect(0, 0, 8, 8);
+            ctx.clearRect(0, 0, 2, 2);
+            const px = ctx.getImageData(4, 4, 1, 1).data;
+            const url = c.toDataURL("image/png");
+            const cs = getComputedStyle(document.getElementById("box"));
+            document.getElementById("out").textContent = [
+              px[0], px[1], px[2], px[3],
+              url.startsWith("data:image/png;base64,"),
+              cs.clear, cs.overflowX, cs.overflowY, cs.isolation
+            ].join("|");
+          </script>
+        </body></html>"##,
+    );
+    rt.set_compiled_stylesheets(Vec::new(), 1024.0, true);
+    let stats = rt.execute_page_scripts(&mut doc, &mut client, "https://example.org/");
+    assert_eq!(stats.scripts_failed, 0, "stats={stats:?}");
+
+    let out = doc.text_content(doc.get_element_by_id_within(doc.root, "out").unwrap());
+    assert_eq!(out, "56|189|248|255|true|left|hidden|scroll|isolate");
+
+    let cid = doc.get_element_by_id_within(doc.root, "c").unwrap();
+    let buf = doc.canvas_buffer(cid).expect("canvas buffer should be synced to Document");
+    assert_eq!((buf.width, buf.height), (8, 8));
+    // Cleared pixel (0,0) is transparent; filled pixel (4,4) is #38bdf8ff.
+    assert_eq!(&buf.rgba[0..4], &[0, 0, 0, 0]);
+    let idx = (4 * 8 + 4) * 4;
+    assert_eq!(&buf.rgba[idx..idx + 4], &[56, 189, 248, 255]);
+}
