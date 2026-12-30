@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>bareweb — A 2.96 MB browser built from scratch in Rust</title>
+  <meta name="description" content="A bare-minimum, privacy-first web browser and headless AI-agent engine written in Rust. Zero crates.io dependencies, 2.96 MB binary, 18-tool MCP server, and sandboxed QuickJS-ng." />
+  <meta name="theme-color" content="#0B0F14" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="bareweb — A 2.96 MB browser built from scratch in Rust" />
+  <meta property="og:description" content="No Chromium. No Blink. No V8. No telemetry. Zero crates.io dependencies. 4,237 warm pages/s and an 18-tool MCP server." />
+  <meta property="og:image" content="https://chetanchet.github.io/bareweb/assets/banner.png" />
+  <meta property="og:url" content="https://chetanchet.github.io/bareweb/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="bareweb — A 2.96 MB browser built from scratch in Rust" />
+  <meta name="twitter:description" content="Zero crates.io dependencies, sandboxed QuickJS-ng, 18-tool MCP server, and 4,237 warm pages/s." />
+  <meta name="twitter:image" content="https://chetanchet.github.io/bareweb/assets/banner.png" />
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header" id="top">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="bareweb home">
+        <img src="assets/logo.png" alt="" width="28" height="28" />
+        <span>bareweb</span>
+      </a>
+
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-label="Toggle navigation" aria-expanded="false" aria-controls="primary-nav">
+        <span></span>
+        <span></span>
+      </button>
+
+      <nav class="primary-nav" id="primary-nav" aria-label="Primary">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#profiles">Profiles</a>
+        <a href="#mcp">MCP Tools</a>
+        <a href="#security">Security</a>
+        <a class="nav-repo" href="https://github.com/chetanchet/bareweb" target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1>A browser engineered down to 2.96&nbsp;MB.</h1>
+          <p class="hero-lead">
+            <strong>bareweb</strong> is a minimal, privacy-first web browser and headless AI-agent engine built from scratch in Rust. No Chromium. No Blink. No V8. No telemetry. Zero crates.io dependencies.
+          </p>
+
+          <div class="install-bar" role="group" aria-label="Build command">
+            <code class="mono" id="install-cmd">git clone https://github.com/chetanchet/bareweb.git &amp;&amp; cd bareweb &amp;&amp; cargo build --release</code>
+            <button class="copy-btn" type="button" data-copy-target="install-cmd" aria-label="Copy build command">Copy</button>
+          </div>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#benchmarks">Explore Benchmarks</a>
+            <a class="btn btn-ghost" href="https://github.com/chetanchet/bareweb" target="_blank" rel="noreferrer">View on GitHub</a>
+          </div>
+        </div>
+
+        <div class="terminal" aria-label="Interactive usage examples">
+          <div class="terminal-bar">
+            <div class="terminal-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="terminal-tabs" role="tablist" aria-label="Usage mode">
+              <button class="term-tab is-active" type="button" role="tab" id="tab-cli" aria-selected="true" aria-controls="panel-cli" data-term-tab="cli">CLI</button>
+              <button class="term-tab" type="button" role="tab" id="tab-mcp" aria-selected="false" aria-controls="panel-mcp" data-term-tab="mcp">MCP</button>
+              <button class="term-tab" type="button" role="tab" id="tab-agent" aria-selected="false" aria-controls="panel-agent" data-term-tab="agent">Agent RPC</button>
+              <button class="term-tab" type="button" role="tab" id="tab-shot" aria-selected="false" aria-controls="panel-shot" data-term-tab="shot">Screenshot</button>
+              <button class="term-tab" type="button" role="tab" id="tab-profiles" aria-selected="false" aria-controls="panel-profiles" data-term-tab="profiles">Profiles</button>
+            </div>
+            <button class="term-copy" type="button" id="term-copy-btn" aria-label="Copy active terminal snippet">Copy</button>
+          </div>
+
+          <div class="terminal-body">
+            <pre class="term-panel is-active" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli"><code><span class="c"># Dump clean Markdown for LLMs or pipes</span>
+<span class="p">$</span> bareweb --headless --dump markdown https://example.org
+
+<span class="c"># Work-stealing parallel crawl (1..=64 workers)</span>
+<span class="p">$</span> bareweb --headless --dump markdown -j 4 \
+    https://example.org/a https://example.org/b
+
+<span class="c"># Print privacy counters &amp; RSS memory to stderr</span>
+<span class="p">$</span> bareweb --headless --dump agent --stats https://example.org</code></pre>
+
+            <pre class="term-panel" role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" hidden><code><span class="c"># Built-in 18-tool MCP server over stdio JSON-RPC 2.0</span>
+<span class="p">$</span> claude mcp add bareweb -- /abs/path/to/bareweb mcp
+
+<span class="c"># Run in hardened privacy mode (JS off, HTTPS-only)</span>
+<span class="p">$</span> bareweb mcp --profile privacy
+
+<span class="c"># Protocol 2025-11-25 (negotiates 2025-06-18, 2025-03-26, 2024-11-05)</span>
+<span class="o">&gt;</span> {"method":"tools/call","params":{"name":"navigate","arguments":{"url":"https://example.org"}}}</code></pre>
+
+            <pre class="term-panel" role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden><code><span class="c"># Persistent warm session over stdio (4,237 pages/s)</span>
+<span class="p">$</span> bareweb --headless --agent
+
+<span class="c"># Or loopback-only HTTP control API (Host/Origin + constant-time Bearer)</span>
+<span class="p">$</span> bareweb --headless --serve 127.0.0.1:8765 --token secret123
+
+<span class="c"># Call POST /rpc with Bearer auth</span>
+<span class="p">$</span> curl -H "Authorization: Bearer secret123" \
+    -d '{"id":1,"method":"navigate","params":{"url":"https://example.org"}}' \
+    http://127.0.0.1:8765/rpc</code></pre>
+
+            <pre class="term-panel" role="tabpanel" id="panel-shot" aria-labelledby="tab-shot" hidden><code><span class="c"># Clean viewport PNG (Flexbox, Grid, tables, inline SVG)</span>
+<span class="p">$</span> bareweb --headless --screenshot out.png \
+    --viewport 1280x720 https://example.org
+
+<span class="c"># Include top URL/TLS/blk chrome bar</span>
+<span class="p">$</span> bareweb --headless --chrome --screenshot bar.png https://example.org
+
+<span class="c"># Optional FreeType/Fontconfig + PNG/JPEG/WebP build</span>
+<span class="p">$</span> cargo build --release --features visual</code></pre>
+
+            <pre class="term-panel" role="tabpanel" id="panel-profiles" aria-labelledby="tab-profiles" hidden><code><span class="c"># Default: compat (sandboxed QuickJS-ng lazy-initialized on first &lt;script&gt;)</span>
+<span class="p">$</span> bareweb https://example.org
+
+<span class="c"># Hardened: privacy (JS off, HTTPS-only, trackers blocked, DNT/GPC)</span>
+<span class="p">$</span> bareweb --profile privacy https://example.org
+
+<span class="c"># Explicit flags override either profile</span>
+<span class="p">$</span> bareweb --profile privacy --js --blocklist extra.txt https://example.org</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Metrics strip -->
+    <section class="metrics-strip" aria-label="Key project metrics">
+      <div class="container metrics-grid">
+        <div class="metric">
+          <div class="metric-value mono">2.96&nbsp;MB</div>
+          <div class="metric-label">Stripped release binary</div>
+        </div>
+        <div class="metric">
+          <div class="metric-value mono">0</div>
+          <div class="metric-label">crates.io dependencies</div>
+        </div>
+        <div class="metric">
+          <div class="metric-value mono">18</div>
+          <div class="metric-label">Built-in MCP tools</div>
+        </div>
+        <div class="metric">
+          <div class="metric-value mono">4,237</div>
+          <div class="metric-label">Warm pages/sec (--agent)</div>
+        </div>
+        <div class="metric">
+          <div class="metric-value mono">177</div>
+          <div class="metric-label">Passing workspace tests</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Performance benchmarks</h2>
+            <p>Measured on Ubuntu 24.04 x86_64 (4× Intel Xeon) against a local HTTP/1.1 server. 1 warmup + 5-run median. Lower time is better.</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="Benchmark dataset">
+            <button class="seg-btn is-active" type="button" role="tab" id="bench-tab-opt" aria-selected="true" data-bench-mode="opt">PRs #15–#18 Pass</button>
+            <button class="seg-btn" type="button" role="tab" id="bench-tab-bb" aria-selected="false" data-bench-mode="bb">vs Blood Browser v0.1.7</button>
+          </div>
+        </div>
+
+        <div class="bench-stage" id="bench-stage" aria-live="polite">
+          <!-- Populated by app.js -->
+        </div>
+
+        <div class="bench-meta-row">
+          <span class="mono" id="bench-caption">Comparing baseline commit bbc7a44 vs e1a8ffe (same VM &amp; fixtures, stripped release build).</span>
+          <a href="https://github.com/chetanchet/bareweb/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noreferrer">Full methodology &amp; fixtures →</a>
+        </div>
+
+        <div class="size-audit">
+          <div class="size-audit-head">
+            <h3>Binary size audit</h3>
+            <span class="mono">2,961,224 bytes (2.96 MB) stripped</span>
+          </div>
+          <div class="size-bar" role="img" aria-label="Binary composition: 2.06 MB code (.text), 757 KB read-only data (.rodata), and 144 KB other sections">
+            <span class="seg-text" style="width: 69.6%" title=".text: ~2.06 MB"></span>
+            <span class="seg-rodata" style="width: 25.6%" title=".rodata: ~757 KB"></span>
+            <span class="seg-other" style="width: 4.8%" title="data/headers/other: ~144 KB"></span>
+          </div>
+          <div class="size-legend mono">
+            <span><i class="swatch swatch-text"></i>.text ~2.06 MB (QuickJS VM + Rust crates, LTO)</span>
+            <span><i class="swatch swatch-rodata"></i>.rodata ~757 KB (Unicode, bootstrap.bc, tracker list, font)</span>
+            <span><i class="swatch swatch-other"></i>data/other ~144 KB</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section class="section section-alt" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Six-crate workspace architecture</h2>
+            <p>Pure Rust <code>std</code> across all six crates, linking only system OpenSSL, zlib, and brotli (plus a vendored MIT QuickJS-ng core). Select any crate to inspect its internals.</p>
+          </div>
+        </div>
+
+        <div class="arch-layout">
+          <div class="arch-diagram" role="tablist" aria-label="Workspace crates">
+            <div class="arch-row arch-row-single">
+              <button class="crate-node is-active" type="button" role="tab" aria-selected="true" data-crate="cli">
+                <span class="crate-name mono">bareweb-cli</span>
+                <span class="crate-tag">entry · TUI · X11 · batch</span>
+              </button>
+            </div>
+            <div class="arch-connector" aria-hidden="true"></div>
+            <div class="arch-row arch-row-single">
+              <button class="crate-node" type="button" role="tab" aria-selected="false" data-crate="agent">
+                <span class="crate-name mono">bareweb-agent</span>
+                <span class="crate-tag">MCP · HTTP API · session</span>
+              </button>
+            </div>
+            <div class="arch-connector arch-connector-sm" aria-hidden="true"></div>
+            <div class="arch-bus" aria-hidden="true"></div>
+            <div class="arch-row arch-row-quad">
+              <button class="crate-node" type="button" role="tab" aria-selected="false" data-crate="net">
+                <span class="crate-name mono">bareweb-net</span>
+                <span class="crate-tag">HTTP/1.1 · TLS</span>
+              </button>
+              <button class="crate-node" type="button" role="tab" aria-selected="false" data-crate="dom">
+                <span class="crate-name mono">bareweb-dom</span>
+                <span class="crate-tag">DOM · CSS · MD</span>
+              </button>
+              <button class="crate-node" type="button" role="tab" aria-selected="false" data-crate="layout">
+                <span class="crate-name mono">bareweb-layout</span>
+                <span class="crate-tag">Flex · Grid · PNG</span>
+              </button>
+              <button class="crate-node" type="button" role="tab" aria-selected="false" data-crate="js">
+                <span class="crate-name mono">bareweb-js</span>
+                <span class="crate-tag">QuickJS-ng</span>
+              </button>
+            </div>
+          </div>
+
+          <aside class="crate-detail" id="crate-detail" aria-live="polite">
+            <!-- Populated by app.js -->
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- Profiles & Config Builder -->
+    <section class="section" id="profiles">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Two explicit profiles, one config builder</h2>
+            <p>Start with real-web compatibility or lock down to strict privacy defaults. Every individual flag overrides the selected profile.</p>
+          </div>
+        </div>
+
+        <div class="profile-compare">
+          <div class="profile-col profile-compat">
+            <div class="profile-title">
+              <h3 class="mono">--profile compat</h3>
+              <span class="label-inline label-cyan">default</span>
+            </div>
+            <ul class="clean-list">
+              <li>Sandboxed QuickJS-ng enabled (lazy init on first <code>&lt;script&gt;</code>)</li>
+              <li>Compatible User-Agent for real-web automation</li>
+              <li>Plain HTTP allowed alongside verified HTTPS</li>
+              <li>Relaxed tracker blocking (re-enable with <code>--block</code>)</li>
+            </ul>
+          </div>
+
+          <div class="profile-col profile-privacy">
+            <div class="profile-title">
+              <h3 class="mono">--profile privacy</h3>
+              <span class="label-inline label-emerald">hardened</span>
+            </div>
+            <ul class="clean-list">
+              <li>JavaScript disabled unless explicitly passed <code>--js</code></li>
+              <li>HTTPS-only enforced (loopback HTTP still allowed)</li>
+              <li>Tracker/ad blocking &amp; tracking-parameter stripping on</li>
+              <li>DNT/GPC headers sent; third-party cookies blocked</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="builder" aria-label="Interactive CLI and MCP config builder">
+          <div class="builder-controls">
+            <div class="ctrl-group">
+              <span class="ctrl-label">Profile</span>
+              <div class="chip-row" data-cfg-group="profile">
+                <button class="chip is-active" type="button" data-val="compat">compat</button>
+                <button class="chip" type="button" data-val="privacy">privacy</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">JavaScript</span>
+              <div class="chip-row" data-cfg-group="js">
+                <button class="chip is-active" type="button" data-val="default">profile default</button>
+                <button class="chip" type="button" data-val="--js">--js</button>
+                <button class="chip" type="button" data-val="--no-js">--no-js</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">Transport</span>
+              <div class="chip-row" data-cfg-group="transport">
+                <button class="chip is-active" type="button" data-val="default">profile default</button>
+                <button class="chip" type="button" data-val="--https-only">--https-only</button>
+                <button class="chip" type="button" data-val="--allow-http">--allow-http</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">Trackers</span>
+              <div class="chip-row" data-cfg-group="trackers">
+                <button class="chip is-active" type="button" data-val="default">profile default</button>
+                <button class="chip" type="button" data-val="--block">--block</button>
+                <button class="chip" type="button" data-val="--no-block">--no-block</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">Viewport</span>
+              <div class="chip-row" data-cfg-group="viewport">
+                <button class="chip is-active" type="button" data-val="1280x720">1280x720</button>
+                <button class="chip" type="button" data-val="1024x768">1024x768</button>
+                <button class="chip" type="button" data-val="1440x900">1440x900</button>
+                <button class="chip" type="button" data-val="390x844">390x844</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <label class="toggle-line">
+                <input type="checkbox" id="cfg-chrome" />
+                <span>Include chrome bar (<code>--chrome</code>)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="builder-outputs">
+            <div class="output-block">
+              <div class="output-head">
+                <span class="mono">CLI screenshot command</span>
+                <button class="copy-btn" type="button" data-copy-target="out-cli">Copy</button>
+              </div>
+              <pre><code class="mono" id="out-cli"></code></pre>
+            </div>
+
+            <div class="output-block">
+              <div class="output-head">
+                <span class="mono">Claude Code MCP registration</span>
+                <button class="copy-btn" type="button" data-copy-target="out-claude">Copy</button>
+              </div>
+              <pre><code class="mono" id="out-claude"></code></pre>
+            </div>
+
+            <div class="output-block">
+              <div class="output-head">
+                <span class="mono">.cursor/mcp.json</span>
+                <button class="copy-btn" type="button" data-copy-target="out-cursor">Copy</button>
+              </div>
+              <pre><code class="mono" id="out-cursor"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MCP Tools -->
+    <section class="section section-alt" id="mcp">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Built-in 18-tool MCP server</h2>
+            <p>Speaks newline-delimited JSON-RPC 2.0 over stdio (protocol <code>2025-11-25</code>; negotiates <code>2025-06-18</code>, <code>2025-03-26</code>, and <code>2024-11-05</code>). Diagnostics go to stderr so stdout stays pure JSON-RPC.</p>
+          </div>
+        </div>
+
+        <div class="filter-bar" role="tablist" aria-label="Filter MCP tools by category">
+          <button class="filter-btn is-active" type="button" role="tab" aria-selected="true" data-mcp-filter="all">All (18)</button>
+          <button class="filter-btn" type="button" role="tab" aria-selected="false" data-mcp-filter="Navigation">Navigation</button>
+          <button class="filter-btn" type="button" role="tab" aria-selected="false" data-mcp-filter="Content">Content</button>
+          <button class="filter-btn" type="button" role="tab" aria-selected="false" data-mcp-filter="Interaction">Interaction</button>
+          <button class="filter-btn" type="button" role="tab" aria-selected="false" data-mcp-filter="Rendering">Rendering</button>
+          <button class="filter-btn" type="button" role="tab" aria-selected="false" data-mcp-filter="JavaScript">JavaScript</button>
+          <button class="filter-btn" type="button" role="tab" aria-selected="false" data-mcp-filter="Session">Session</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="tools-table">
+            <thead>
+              <tr>
+                <th scope="col">Tool</th>
+                <th scope="col">Category</th>
+                <th scope="col">Description</th>
+              </tr>
+            </thead>
+            <tbody id="mcp-tools-body">
+              <!-- Populated by app.js -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security -->
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Security &amp; sandboxing</h2>
+            <p>Designed to inspect untrusted web pages and drive automated agents without exposing the host filesystem, process APIs, or local control surface.</p>
+          </div>
+        </div>
+
+        <div class="sec-grid">
+          <article class="sec-item">
+            <h3>Sandboxed QuickJS-ng v0.18.0</h3>
+            <p>Vendored core only — no <code>quickjs-libc</code>, no filesystem, and no subprocess access. Fresh realm per navigation, 16&nbsp;MiB heap limit (<code>--js-mem</code>), and 2000&nbsp;ms per-turn timeout (<code>--js-timeout</code>).</p>
+          </article>
+          <article class="sec-item">
+            <h3>Strict TLS 1.2+ &amp; resumption</h3>
+            <p>System OpenSSL verifies certificates, hostnames, and SNI on every HTTPS connection. Shared <code>SSL_CTX</code> and a 32-host <code>SSL_SESSION</code> cache eliminate redundant handshakes safely.</p>
+          </article>
+          <article class="sec-item">
+            <h3>Hardened loopback HTTP API</h3>
+            <p><code>--serve</code> binds strictly to loopback, validates <code>Host</code> and <code>Origin</code> headers to prevent DNS rebinding/CSRF, and compares Bearer tokens in constant time.</p>
+          </article>
+          <article class="sec-item">
+            <h3>SSRF &amp; redirect guards</h3>
+            <p>Redirects are capped at 10 hops, cross-origin <code>Referer</code> is stripped, and JS <code>fetch()</code> routes through <code>bareweb-net</code> with scheme and loopback enforcement.</p>
+          </article>
+          <article class="sec-item">
+            <h3>Zero-disk privacy state</h3>
+            <p>Cookies, Web Storage, history, and session caches live purely in memory and vanish on exit. Third-party cookies are blocked in <code>privacy</code> mode.</p>
+          </article>
+          <article class="sec-item">
+            <h3>Bounded resource limits</h3>
+            <p>Response bodies are capped at 8&nbsp;MiB (<code>--max-bytes</code>) <em>after</em> gzip/deflate/brotli decompression, preventing zip-bomb exhaustion. Network timeout defaults to 15&nbsp;s.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/logo.png" alt="" width="20" height="20" />
+        <span class="mono">bareweb</span>
+        <span class="footer-sep">·</span>
+        <span>MIT OR Apache-2.0</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/chetanchet/bareweb" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://github.com/chetanchet/bareweb/blob/main/README.md" target="_blank" rel="noreferrer">README</a>
+        <a href="https://github.com/chetanchet/bareweb/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noreferrer">BENCHMARKS.md</a>
+        <a href="https://github.com/chetanchet/bareweb/actions/workflows/ci.yml" target="_blank" rel="noreferrer">CI</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
