@@ -1,45 +1,72 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="bareweb — a 2.48 MB browser built from scratch in Rust" width="100%" />
+  <img src="docs/assets/banner.png" alt="bareweb — a 2.96 MB browser built from scratch in Rust" width="100%" />
 </p>
 
 <p align="center">
+  <a href="https://chetanchet.github.io/bareweb/"><img src="https://img.shields.io/badge/docs-landing%20page-38BDF8.svg" alt="Live Landing Page" /></a>
   <a href="https://github.com/chetanchet/bareweb/actions/workflows/ci.yml"><img src="https://github.com/chetanchet/bareweb/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License: MIT / Apache-2.0" />
   <img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust edition 2021" />
   <img src="https://img.shields.io/badge/crates.io%20deps-0-38BDF8.svg" alt="crates.io dependencies: 0" />
-  <img src="https://img.shields.io/badge/binary-2.48%20MB-38BDF8.svg" alt="Binary: 2.48 MB" />
+  <img src="https://img.shields.io/badge/binary-2.96%20MB-38BDF8.svg" alt="Binary: 2.96 MB" />
+  <img src="https://img.shields.io/badge/MCP%20tools-18-38BDF8.svg" alt="MCP tools: 18" />
 </p>
 
 <p align="center">
   <b>bareweb</b> is a bare-minimum, privacy-first web browser and headless AI-agent engine written in Rust.<br/>
-  No Chromium. No Blink. No V8. No telemetry. <b>Zero crates.io dependencies.</b>
+  No Chromium. No Blink. No V8. No telemetry. <b>Zero crates.io dependencies.</b><br/>
+  <a href="https://chetanchet.github.io/bareweb/"><b>Explore the Interactive Landing Page →</b></a> ·
+  <a href="docs/BENCHMARKS.md"><b>Benchmarks</b></a> ·
+  <a href="#mcp-server-18-tools"><b>MCP Server</b></a> ·
+  <a href="#architecture"><b>Architecture</b></a>
 </p>
 
 ---
 
 ## Why bareweb?
 
-- **~2.96 MB binary.** A stripped release build is currently 2,961,224 bytes (2.96 MB; originally 2.48 MB before CSS Grid, tables, inline SVG, ES modules, and Web API expansions — still ~9× smaller than Blood Browser). It links only system libraries (OpenSSL, zlib, brotli).
+- **2.96 MB stripped binary.** A release build is **2,961,224 bytes** (~9.3× smaller than Blood Browser v0.1.7's 27.46 MB) while including CSS Grid, tables, positioning, inline SVG, ES modules, open Shadow DOM, and modern Web APIs. Links only system OpenSSL, zlib, and brotli.
 - **Zero crates.io dependencies.** All six workspace crates are pure Rust `std`, plus a vendored core build of MIT-licensed QuickJS-ng `v0.18.0` for JavaScript.
-- **Privacy-first terminal browser and AI-agent engine.** An interactive TUI, headless dump/screenshot modes, a JSON-RPC agent loop, a loopback-only HTTP control API, and a built-in 18-tool MCP server (`bareweb mcp`).
-- **Real layout and rendering.** CSS Flexbox, CSS Grid, tables, positioning, and inline SVG are always on. `--features visual` adds system FreeType/Fontconfig fonts, PNG/JPEG decoding, and optional WebP when `libwebp` is present at build time.
+- **Built for AI agents and humans alike.** Ships an interactive TTY browser, optional runtime-loaded X11 GUI (`--gui`), headless dump/crawl/screenshot modes, a persistent JSON-RPC agent loop (`4,237 warm pages/s`), a hardened loopback HTTP API, and an **18-tool MCP server** (`bareweb mcp`).
+- **Real layout & software rendering.** CSS Flexbox, Grid, tables, floats, positioning, `border-radius`, `opacity`, and inline `<svg>` are always enabled. `--features visual` adds FreeType/Fontconfig fonts, PNG/JPEG decoding, and optional WebP (`libwebp`).
+- **Two clear profiles.** `compat` (default) enables lazy-initialized sandboxed JS for real-web automation; `privacy` disables JS, enforces HTTPS-only, strips tracking params, blocks trackers/third-party cookies, and sends DNT/GPC.
 
-## Benchmarks vs Blood Browser v0.1.7
+## Performance Benchmarks
 
 <p align="center">
-  <img src="docs/assets/benchmarks.png" alt="bareweb vs Blood Browser v0.1.7 benchmarks" width="100%" />
+  <img src="docs/assets/benchmarks.png" alt="bareweb performance benchmarks — PRs #15–#18 optimization pass and Blood Browser v0.1.7 baseline" width="100%" />
 </p>
 
-| Benchmark | Blood Browser v0.1.7 | bareweb default | bareweb visual | bareweb advantage |
-|---|---:|---:|---:|---:|
-| Binary size | 27.46 MB | **2.48 MB** | 2.51 MB | **11× smaller** |
-| 20 KB article → markdown | 5.18 ms | **2.92 ms** | 3.20 ms | **1.77× faster** |
-| JS DOM page | 5.90 ms | **4.19 ms** | 4.37 ms | **1.41× faster** |
-| 1280×720 screenshot | 18.98 ms | **13.59 ms** | 15.14 ms | **1.40× faster** |
-| 100-page crawl, `-j 1` | 0.080 s | **0.051 s** | 0.063 s | **1.57× faster** |
-| 100-page crawl, `-j 4` | 0.076 s | **0.044 s** | 0.046 s | **1.73× faster** |
+### Latest Optimization Pass (PRs #15–#18)
 
-bareweb is faster in **6/6** benchmarks. Measured on Ubuntu 24.04 x86_64 (4× Intel Xeon) against a local HTTP/1.1 server, 1 warmup + 5-run median; timings include process startup. Full methodology, fixtures, and commands: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Measured on Ubuntu 24.04 x86_64 (4× Intel Xeon) against a local HTTP/1.1 server; 1 warmup + 5-run median, stripped release build (`bbc7a44` → `e1a8ffe`).
+
+| Workload | Baseline (`bbc7a44`) | After PRs #16–#18 | Speedup |
+|---|---:|---:|---:|
+| `heavy css+dom (compat)` (200 rules, 400+ nodes) | 9.71 ms | **5.00 ms** (min 4.75 ms) | **1.94×** |
+| `heavy css+dom (privacy)` | 6.03 ms | **5.36 ms** (min 4.96 ms) | **1.13×** |
+| `screenshot 1280×720` | 16.88 ms | **14.50 ms** (min 13.82 ms) | **1.16×** |
+| `jsdom 40 li (compat)` | 7.07 ms | **6.92 ms** (min 6.36 ms) | **1.02×** |
+| `article 20KB md (compat)` | — | **4.20 ms** (min 4.04 ms) | lazy JS |
+| `crawl 100p -j 1 (compat)` | — | **23.61 ms** (4,235 p/s) | matches privacy |
+| `crawl 100p -j 4 (compat)` | 98.73 ms | **51.15 ms** | **1.93×** |
+| `warm 100p md (compat)` (`--agent`) | — | **23.60 ms** (**4,237 p/s**) | — |
+| `warm 100p md (privacy)` (`--agent`) | — | **25.28 ms** (**3,955 p/s**) | — |
+
+### Reference vs Blood Browser v0.1.7
+
+Historical baseline recorded in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) alongside current `e1a8ffe` numbers:
+
+| Metric | Blood Browser v0.1.7 | `bareweb` (`e1a8ffe`) | Comparison |
+|---|---:|---:|---:|
+| Stripped binary size | 27.46 MB | **2.96 MB** | **9.3× smaller** |
+| 20 KB article → markdown | 5.18 ms | **4.20 ms** (compat) | **1.23× faster** |
+| 1280×720 screenshot | 18.98 ms | **14.50 ms** | **1.31× faster** |
+| 100-page crawl, `-j 1` | 80.00 ms | **23.61 ms** (compat) | **3.4× faster** |
+| 100-page crawl, `-j 4` | 76.00 ms | **51.15 ms** (compat) | **1.49× faster** |
+| JS DOM page (40 `<li>` + sum) | **5.90 ms** | 6.92 ms | parity + extra Web APIs |
+
+> Full methodology, fixtures, binary size audit (`.text` ~2.06 MB, `.rodata` ~757 KB, `data`/other ~144 KB), and historical tables: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Quick Start
 
@@ -49,33 +76,34 @@ Requires Rust stable (edition 2021) and system OpenSSL, zlib, and brotli develop
 git clone https://github.com/chetanchet/bareweb.git
 cd bareweb
 
-# Default build (2.48 MB, bitmap font, image placeholders)
+# Default release build (2.96 MB, bitmap font, image placeholders)
 cargo build --release
-cargo test --workspace
+cargo test --workspace    # 177 passing tests
 
-# Opt-in visual build (2.51 MB): needs libfreetype-dev libfontconfig1-dev libpng-dev libjpeg-dev
+# Opt-in visual build: needs libfreetype-dev libfontconfig1-dev libpng-dev libjpeg-dev
 cargo build --release --features visual
 ```
 
-The binary is `target/release/bareweb`.
+The compiled binary is `target/release/bareweb`.
 
-### Interactive terminal browser
+### Interactive terminal & X11 GUI
 
 ```bash
 bareweb https://example.org
 bareweb file:///path/to/page.html
+bareweb --gui https://example.org   # loads libX11.so.6 at runtime via dlopen
 ```
 
-In a TTY, single-key navigation is active (`b` back, `r` reload, `l` list links, `t` toggle text/markdown/agent view, `i` info/stats, `j`/`k`/arrows/space/`u` scroll, `q` quit). Type `g`, `c`, `f`, `s`, `p`, or a digit to enter a command line (`g <url>`, `c <ref>` click, `f <ref> <value>` fill, `s <ref>` submit, `p <file.png>` screenshot).
+In a TTY, single-key navigation is active (`b` back, `r` reload, `l` list links, `t` toggle text/markdown/agent view, `i` info/stats, `j`/`k`/arrows/space/`u` scroll, `q` quit). Type `g`, `c`, `f`, `s`, `p`, or a digit for command mode (`g <url>`, `c <ref>` click, `f <ref> <value>` fill, `s <ref>` submit, `p <file.png>` screenshot).
 
 ### Profiles
 
 ```bash
-# compat (default): sandboxed QuickJS-ng on, compatible User-Agent, relaxed privacy blocks
+# compat (default): sandboxed QuickJS-ng (lazy init), compatible UA, HTTP allowed
 bareweb https://example.org
 bareweb --profile compat https://example.org
 
-# privacy: HTTPS-only, tracker blocking, DNT/GPC, JavaScript off
+# privacy: JS off, HTTPS-only (loopback HTTP allowed), trackers blocked, DNT/GPC
 bareweb --profile privacy https://example.org
 ```
 
@@ -90,7 +118,7 @@ bareweb --headless --dump json https://example.org
 bareweb --headless --dump agent https://example.org --stats
 bareweb --headless --dump links https://example.org
 
-# Multi-URL crawl with parallel workers (-j / --jobs, 1..=64)
+# Work-stealing multi-URL crawl (-j / --jobs, 1..=64)
 bareweb --headless --dump markdown -j 4 https://example.org/a https://example.org/b
 
 # Clean viewport screenshot (no URL/status chrome bar)
@@ -100,17 +128,27 @@ bareweb --headless --screenshot out.png --viewport 1280x720 https://example.org
 bareweb --headless --chrome --screenshot out.png --viewport 1280x720 https://example.org
 ```
 
-### MCP server for Claude Code and Cursor
+### Agent interfaces
 
 ```bash
-bareweb mcp
-bareweb mcp --profile privacy
+bareweb --headless --agent                                   # persistent JSON-RPC over stdio
+bareweb --headless --serve 127.0.0.1:8765 --token secret123  # loopback-only HTTP control API
+
+curl -H "Authorization: Bearer secret123" \
+  -d '{"id":1,"method":"navigate","params":{"url":"https://example.org"}}' \
+  http://127.0.0.1:8765/rpc
 ```
 
-Claude Code:
+## MCP Server (18 Tools)
+
+`bareweb mcp` speaks newline-delimited JSON-RPC 2.0 over stdio (protocol version `2025-11-25`, also negotiating `2025-06-18`, `2025-03-26`, and `2024-11-05`). Diagnostics go to stderr so stdout stays pure JSON-RPC.
 
 ```bash
+# Claude Code
 claude mcp add bareweb -- /absolute/path/to/bareweb mcp
+
+# Privacy-hardened MCP server
+claude mcp add bareweb -- /absolute/path/to/bareweb mcp --profile privacy
 ```
 
 Cursor (`.cursor/mcp.json`) or a project `.mcp.json`:
@@ -126,35 +164,26 @@ Cursor (`.cursor/mcp.json`) or a project `.mcp.json`:
 }
 ```
 
-The default `compat` profile enables sandboxed JavaScript. Pass `--profile privacy` for JS off, HTTPS-only, and tracker blocking. MCP `screenshot` returns a clean viewport image; pass `"chrome": true` to include the URL/status bar. stdout is reserved for MCP JSON-RPC; diagnostics go to stderr.
-
-### Agent interfaces
-
-```bash
-bareweb --headless --agent                                   # JSON-RPC over stdio
-bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only HTTP control API
-```
-
-## MCP Server (18 Tools)
-
-`bareweb mcp` speaks newline-delimited JSON-RPC 2.0 (protocol version `2025-11-25`, also negotiating `2025-06-18`, `2025-03-26`, and `2024-11-05`).
-
 | Category | Tools |
 |---|---|
 | Navigation | `navigate`, `back`, `forward`, `reload` |
 | Page content | `snapshot` (`json`, `agent`, `text`, `markdown`), `extract_links`, `extract_text` |
 | Interaction | `click`, `fill`, `submit` |
-| Rendering | `set_viewport`, `screenshot` (clean viewport MCP image by default, or a `.png`/`.ppm` file when `path` is set; `chrome: true` draws the URL/status bar) |
-| JavaScript | `eval`, `console`, `wait_timers` (on by default in `compat`; require `--js` when using `--profile privacy`) |
+| Rendering | `set_viewport`, `screenshot` (clean PNG viewport MCP image by default, or `.png`/`.ppm` file when `path` is set; `chrome: true` adds URL/TLS bar) |
+| JavaScript | `eval`, `console`, `wait_timers` (on in `compat`; require `--js` in `--profile privacy`) |
 | Session & privacy | `stats`, `cookies_clear`, `block_domain` |
 
-## Privacy & Security
+## Security & Sandboxing
 
-- **JavaScript on by default** in the `compat` profile. Pass `--profile privacy` or `--no-js` to turn it off. When enabled, QuickJS-ng runs sandboxed: vendored core only (no `quickjs-libc`, filesystem, or process access), a fresh realm per navigation, a 16 MiB heap limit (`--js-mem`), and a 2000 ms per-turn timeout (`--js-timeout`).
-- **HTTPS-only in `privacy`.** The default `compat` profile allows plain HTTP; pass `--https-only` or `--profile privacy` to refuse non-localhost HTTP. TLS verifies certificates, hostname, and SNI.
-- **Tracker/ad blocking and tracking-parameter stripping** on in `privacy`; extend with `--blocklist <file>`. Re-enable blocking in `compat` with `--block`.
-- **In-memory only.** Cookies, storage, and history are never written to disk. Third-party cookies are blocked and cross-origin `Referer` is suppressed.
-- **Hard limits.** Response cap `--max-bytes` (default 8 MiB, applied after decompression), network timeout `--timeout` (default 15 s), and a 10-hop redirect cap.
+- **Sandboxed QuickJS-ng `v0.18.0`.** Vendored core only — no `quickjs-libc`, filesystem, or process access. Fresh realm per navigation, lazy initialization on script-free pages, **16 MiB** heap limit (`--js-mem`), and **2000 ms** per-turn timeout (`--js-timeout`).
+- **Strict TLS 1.2+ with session resumption.** System OpenSSL verifies certificates, hostname, and SNI. Shared `SSL_CTX` and a 32-host `SSL_SESSION` cache avoid redundant handshakes.
+- **Hardened loopback HTTP API (`--serve`).** Validates `Host` (DNS rebinding guard) and `Origin` (CSRF guard), rejects oversized request bodies with `413`, and checks Bearer tokens in constant time.
+- **SSRF & redirect guards.** 10-hop redirect cap, cross-origin `Referer` suppression, and JS `fetch()` routed through `bareweb-net` with scheme and loopback enforcement.
+- **In-memory only.** Cookies, Web Storage, history, and stylesheet caches vanish on exit. Third-party cookies are blocked in `privacy` mode; extend tracker blocking with `--blocklist <file>`.
+- **Hard resource limits.** Response cap `--max-bytes` (default `8388608` bytes / 8 MiB, enforced *after* decompression) and network timeout `--timeout` (default `15` s).
+
+<details>
+<summary><b>All CLI flags</b></summary>
 
 | Flag | Default | Description |
 |---|---|---|
@@ -171,44 +200,41 @@ bareweb --headless --serve 127.0.0.1:8765 --token secret123    # loopback-only H
 | `--viewport <WxH>` | `1024x768` | Layout viewport dimensions |
 | `-j, --jobs <N>` | `1` | Parallel workers for multi-URL `--dump` (1..=64) |
 | `--timeout <secs>` | `15` | Network timeout in seconds |
-| `--max-bytes <n>` | `8388608` | Maximum response body size in bytes |
+| `--max-bytes <n>` | `8388608` | Maximum response body size in bytes (post-decompression) |
 | `--stats` | off | Print security/privacy and RSS memory stats to stderr |
 | `-h, --help` / `-V, --version` | — | Show help or version |
+
+</details>
 
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/architecture.png" alt="bareweb six-crate architecture" width="100%" />
+  <img src="docs/assets/architecture.png" alt="bareweb six-crate architecture diagram" width="100%" />
 </p>
 
-| Crate | Purpose | External deps |
-|---|---|---|
-| `bareweb-cli` | `bareweb` binary: arg parser, interactive TUI, headless dump/screenshot/agent/serve modes, `bareweb mcp` | None (`std` only) |
-| `bareweb-agent` | JSON parser/serializer, stateful `BrowserSession`, JSON-RPC stdio loop, loopback HTTP control API, 18-tool MCP server | None (`std` only) |
-| `bareweb-net` | HTTP/1.1 keep-alive + HTTPS client with strict TLS verification, gzip/deflate/brotli decoding, charset detection, tracker blocklist, tracking-parameter stripping, in-memory cookies, `file://` and `data:` | None (`std` + system `libssl`/`libcrypto`/`libz`/`libbrotlidec`) |
-| `bareweb-dom` | Arena DOM, HTML parser, CSS parser/cascade, selector engine, snapshot/Markdown/agent extraction, form submission | None (`std` only) |
-| `bareweb-layout` | Block/inline/flex/grid/table layout, positioning, bitmap font, software framebuffer, PNG encoder, inline SVG; optional `--features visual` FreeType/Fontconfig fonts and PNG/JPEG/WebP decoding | None (`std` only; visual links system libs) |
-| `bareweb-js` | Sandboxed QuickJS-ng `v0.18.0` with DOM/Web API bridge, timers, in-memory storage, and `bareweb-net`-routed `fetch()` | None (`std` + vendored MIT C core) |
+| Crate | Tests | Purpose | External deps |
+|---|---:|---|---|
+| `bareweb-cli` | 24 | `bareweb` binary: arg parser, TUI, optional X11 GUI, work-stealing `--dump`, `--screenshot`, `--agent`, `--serve`, `bareweb mcp` | None (`std` only) |
+| `bareweb-agent` | 26 | Hand-written JSON (`std::fmt::Write`), stateful `BrowserSession`, zero-clone history, `SharedStylesheetCache`, loopback HTTP API, 18-tool MCP server | None (`std` only) |
+| `bareweb-net` | 25 | HTTP/1.1 multi-host pool (16), strict TLS 1.2+ with shared `SSL_CTX` & `SSL_SESSION` resumption (32), stack-buffered gzip/deflate/brotli, `HashSet` tracker blocker, cookies | `std` + system `libssl`, `libcrypto`, `libz`, `libbrotlidec` |
+| `bareweb-dom` | 32 | Arena DOM, `tag_mask` bitmask, O(1) `id_index`, boxed `ComputedStyle`, indexed `CompiledStylesheet` (`u32` buckets), incremental dirty-subtree restyle, zero-clone Markdown/snapshot | None (`std` only) |
+| `bareweb-layout` | 45 | Block/inline/Flex/Grid/table/float/positioned layout, aligned `u32` fills, branchless PNG Sub filter peel, `Arc<[u8]>` bitmaps, inline SVG, optional `--features visual` | None (`std` only; `visual` links system libs) |
+| `bareweb-js` | 25 | Sandboxed QuickJS-ng `v0.18.0`, precompiled `bootstrap.bc`, lazy init/cascade, ES modules, open Shadow DOM, `bareweb-net`-routed `fetch()` | `std` + vendored MIT C core |
 
 ## Rendering Limitations
 
-bareweb uses a small software renderer. Screenshots are useful for layout debugging and agent inspection; they are not a Chrome/WPT-complete paint.
+bareweb uses a compact software renderer designed for layout debugging, fast snapshots, and agent inspection rather than Chrome/WPT parity.
 
 **Supported today**
-- Block, inline, list-item, CSS Flexbox, CSS Grid (`fr`, `repeat`, `minmax`, `gap`, `grid-column`), and CSS table layout (`table`, `inline-table`, row groups, rows, cells, captions), including nested tables, `colspan`/`rowspan`, and common HTML table attributes (`width`, `cellpadding`, `cellspacing`, `border`, `bgcolor`, `align`, `valign`).
-- `position: relative/absolute/fixed/sticky`, `z-index` paint order, and `box-sizing: content-box | border-box`.
-- `border-radius`, `opacity`, and basic inline `<svg>` rasterization (`viewBox`, `rect`, `circle`, `ellipse`, `line`, `polygon`, `polyline`, and `M/L/H/V/Z` paths).
-- Basic `float: left/right` so a sidebar can sit beside in-flow content.
-- `display: none`, the HTML `hidden` attribute, `visibility: hidden`, and collapsed `width:0; height:0; overflow:hidden` boxes are omitted from layout and paint.
-- Default build: 8×16 bitmap font and compact image placeholders. Tiny UI images and SVGs use a small box instead of a large `[img: …]` label.
-- `--screenshot` writes a clean page viewport by default; `--chrome` adds the top URL/TLS/blk bar.
-- `--gui`: X11 window (loaded at runtime) with Back/Forward, URL bar, loading indicator, wheel scrolling, and text-input editing.
-- `--features visual`: system FreeType/Fontconfig fonts and PNG/JPEG decoding. WebP decoding is enabled only when system `libwebp` is available at build time.
+- Block, inline, list-item, CSS Flexbox, CSS Grid (`fr`, `repeat`, `minmax`, `gap`, `grid-column`), and CSS tables (`colspan`/`rowspan`, HTML table attributes).
+- `position: relative/absolute/fixed/sticky`, `z-index`, `box-sizing`, `border-radius`, `opacity`, basic `float: left/right`, and inline `<svg>` (`viewBox`, shapes, `M/L/H/V/Z` paths).
+- Default build uses an 8×16 bitmap font and compact image placeholders. `--features visual` adds FreeType/Fontconfig fonts and PNG/JPEG decoding (plus WebP when `libwebp` is installed).
+- `--gui` loads `libX11.so.6` at runtime with Back/Forward, URL bar, loading indicator, wheel scrolling, and text editing.
 
 **Not implemented yet**
 - Complete float/clear wrapping and scrolling containers.
 - `<canvas>`, WebGL, and WebGPU.
-- Full Web Platform Tests / Chrome parity (advanced selectors, stacking, web fonts as a separate download, and many CSS properties).
+- Full Web Platform Tests / Chrome parity (advanced selectors, full stacking contexts, downloaded web fonts).
 
 ## License
 
