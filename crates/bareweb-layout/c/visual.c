@@ -218,8 +218,7 @@ static int set_face_size(FT_Face face, unsigned px) {
     return FT_Select_Size(face, best) == 0;
 }
 
-static FT_Face fallback_face_for(uint32_t cp, unsigned px) {
-    if (!FcInit()) return NULL;
+static FcPattern *match_fallback_pattern(uint32_t cp, int with_defaults, int require_scalable) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return NULL;
     FcCharSet *cs = FcCharSetCreate();
@@ -229,31 +228,48 @@ static FT_Face fallback_face_for(uint32_t cp, unsigned px) {
     }
     FcCharSetAddChar(cs, (FcChar32)cp);
     FcPatternAddCharSet(pat, FC_CHARSET, cs);
-    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-    FcConfigSubstitute(NULL, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
+    if (require_scalable) FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    if (with_defaults) {
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+    }
     FcResult result = FcResultNoMatch;
     FcPattern *match = FcFontMatch(NULL, pat, &result);
     FcCharSetDestroy(cs);
     FcPatternDestroy(pat);
-    if (!match) {
-        /* Color emoji fonts are often bitmap-only; retry without the scalable constraint. */
-        pat = FcPatternCreate();
-        if (!pat) return NULL;
-        cs = FcCharSetCreate();
-        if (!cs) {
-            FcPatternDestroy(pat);
-            return NULL;
+    return match;
+}
+
+static int is_placeholder_font(FcPattern *match) {
+    FcChar8 *file = NULL;
+    if (FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch || !file) return 1;
+    /* LastResort.otf (macOS) has a tofu box for every codepoint and wins
+       fontconfig's default-family scoring over real emoji fonts. */
+    return strstr((const char *)file, "LastResort") != NULL;
+}
+
+static FT_Face fallback_face_for(uint32_t cp, unsigned px) {
+    if (!FcInit()) return NULL;
+    FcPattern *match = NULL;
+    /* Try the configured match first, then looser patterns. Color emoji fonts
+       are often bitmap-only, and default family substitution can resolve to a
+       placeholder font, so fall back to a raw charset-only match. */
+    static const int attempts[4][2] = {
+        {1, 1},
+        {1, 0},
+        {0, 1},
+        {0, 0},
+    };
+    for (int i = 0; i < 4 && !match; i++) {
+        FcPattern *candidate = match_fallback_pattern(cp, attempts[i][0], attempts[i][1]);
+        if (!candidate) continue;
+        if (is_placeholder_font(candidate)) {
+            FcPatternDestroy(candidate);
+            continue;
         }
-        FcCharSetAddChar(cs, (FcChar32)cp);
-        FcPatternAddCharSet(pat, FC_CHARSET, cs);
-        FcConfigSubstitute(NULL, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
-        match = FcFontMatch(NULL, pat, &result);
-        FcCharSetDestroy(cs);
-        FcPatternDestroy(pat);
-        if (!match) return NULL;
+        match = candidate;
     }
+    if (!match) return NULL;
 
     FcChar8 *file = NULL;
     if (FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch || !file) {
